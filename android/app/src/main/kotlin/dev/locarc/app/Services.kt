@@ -131,10 +131,7 @@ class Updater(
                         engine.auth,
                     )
                 val (url, sha256) = sync.downloadUrl() ?: return@launch
-                val apk =
-                    dev.locarc.core
-                        .UrlConnectionTransport()
-                        .download(url)
+                val apk = sync.download(url)
                 val digest = MessageDigest.getInstance("SHA-256").digest(apk).joinToString("") { "%02x".format(it) }
                 if (digest != sha256 || apk.size.toLong() != release.size) {
                     context.graph.report(

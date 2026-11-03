@@ -26,7 +26,10 @@ interface HttpTransport {
         bearer: String?,
     ): HttpResponse
 
-    suspend fun download(url: String): ByteArray
+    suspend fun download(
+        url: String,
+        bearer: String?,
+    ): ByteArray
 }
 
 /** `HttpURLConnection`, the platform's own client: no extra dependency. */
@@ -56,12 +59,18 @@ class UrlConnectionTransport(
             }
         }
 
-    override suspend fun download(url: String): ByteArray =
+    override suspend fun download(
+        url: String,
+        bearer: String?,
+    ): ByteArray =
         withContext(Dispatchers.IO) {
             val c = URI(url).toURL().openConnection() as HttpURLConnection
             try {
                 c.connectTimeout = timeoutMs
                 c.readTimeout = 120_000
+                if (bearer != null) c.setRequestProperty("Authorization", "Bearer $bearer")
+                // 401: the token is stale, and SyncClient re-mints once, as for any call.
+                if (c.responseCode == 401) throw ConvexCallException("UNAUTHENTICATED", "download refused: HTTP 401")
                 if (c.responseCode != 200) throw IOException("download failed: HTTP ${c.responseCode}")
                 c.inputStream.use { it.readBytes() }
             } finally {
@@ -81,6 +90,11 @@ class ConvexHttp(
     private val transport: HttpTransport,
 ) {
     private val json = Json { ignoreUnknownKeys = true }
+
+    suspend fun download(
+        url: String,
+        token: String,
+    ): ByteArray = transport.download(url, token)
 
     suspend fun call(
         kind: String,
@@ -165,12 +179,15 @@ class SyncClient(
     suspend fun sync(req: SyncRequest): SyncReply =
         withToken { token -> syncReplyFromJson(api.call("mutation", "sync:sync", req.toArgs(), token)) }
 
-    /** A fresh storage URL for the promoted release, or null when there is none. */
+    /** Where the promoted release downloads from, and its SHA-256; null when there is none. */
     suspend fun downloadUrl(): Pair<String, String>? =
         withToken { token ->
-            val v = api.call("query", "releases:downloadUrl", JsonObject(emptyMap()), token)
+            val v = api.call("query", "releases:downloadUrl", buildJsonObject { put("authenticated", true) }, token)
             (v as? JsonObject)?.let { it.s("url")!! to it.s("sha256")!! }
         }
+
+    /** The APK itself: the backend checks this Receiver's token on every download. */
+    suspend fun download(url: String): ByteArray = withToken { token -> api.download(url, token) }
 
     /** One retry with a forced re-mint when the backend says the token is no good. */
     private suspend fun <T> withToken(block: suspend (String) -> T): T =

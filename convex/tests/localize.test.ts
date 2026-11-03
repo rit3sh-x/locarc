@@ -10,6 +10,7 @@ import type { EmitterRecord } from "../lib/readingCodec";
 import {
   advance,
   asReceiver,
+  expectWarnings,
   makeTest,
   setUp,
   type T,
@@ -237,7 +238,7 @@ test("an unreadable Reading stored before sync checked them is skipped, not fata
       payload: Uint8Array.of(1, 0, 0).buffer,
     });
   });
-  await advance(t, 6 * 60_000);
+  await expectWarnings(["Skipped R1's unreadable Reading"], () => advance(t, 6 * 60_000));
   expect(await t.run((ctx) => ctx.db.query("scans").first())).toMatchObject({
     state: "done",
     located: 1,

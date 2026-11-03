@@ -185,7 +185,10 @@ class FakeBackend(
         }
     }
 
-    override suspend fun download(url: String) = ByteArray(0)
+    override suspend fun download(
+        url: String,
+        bearer: String?,
+    ) = ByteArray(0)
 
     /** Every Reading the phone has synced, decoded. */
     fun readings(): List<ReadingUpload> =

@@ -2,7 +2,7 @@ import { afterEach, describe, expect, setSystemTime, test } from "bun:test";
 import { api, components } from "../_generated/api";
 import { createAuth } from "../auth";
 import { SIGN_IN_ATTEMPTS, SIGN_IN_WINDOW_MS } from "../team";
-import { asOperator, expectCode, makeTest, setUp, type T } from "./harness.setup";
+import { asOperator, expectCode, expectWarnings, makeTest, setUp, type T } from "./harness.setup";
 
 const signUp = (t: T, token: string, email: string, password = "password-123") =>
   t.run((ctx) =>
@@ -93,7 +93,9 @@ describe("reset links", () => {
       createAuth(ctx).api.resetPassword({ body: { token, newPassword: "brand-new-pass-1" } }),
     );
     await signIn(t, "first@example.com", "brand-new-pass-1");
-    await expect(signIn(t, "first@example.com", "password-123")).rejects.toThrow();
+    await expectWarnings(["Invalid password"], async () => {
+      await expect(signIn(t, "first@example.com", "password-123")).rejects.toThrow();
+    });
     await expect(
       t.run((ctx) =>
         createAuth(ctx).api.resetPassword({ body: { token, newPassword: "again-pass-123" } }),
@@ -127,7 +129,9 @@ describe("removing Operators", () => {
       }),
     );
     expect(users.page.map((u: { email: string }) => u.email)).toEqual(["first@example.com"]);
-    await expect(signIn(t, "second@example.com", "password-123")).rejects.toThrow();
+    await expectWarnings(["User not found"], async () => {
+      await expect(signIn(t, "second@example.com", "password-123")).rejects.toThrow();
+    });
 
     await expectCode(
       first.mutation(api.team.removeOperator, { operatorId: ids["first@example.com"] as never }),
@@ -147,9 +151,11 @@ describe("sign-in over HTTP", () => {
   test("an Operator account takes a fixed number of password attempts per window", async () => {
     const t = makeTest();
     await setUp(t);
-    for (let i = 0; i < SIGN_IN_ATTEMPTS; i++) {
-      expect((await post(t, "first@example.com", `wrong-pass-${i}`)).status).toBe(401);
-    }
+    await expectWarnings(["Invalid password"], async () => {
+      for (let i = 0; i < SIGN_IN_ATTEMPTS; i++) {
+        expect((await post(t, "first@example.com", `wrong-pass-${i}`)).status).toBe(401);
+      }
+    });
     // Counted before the password is checked: even the right one waits out the window.
     const locked = await post(t, "First@Example.com", "password-123");
     expect(locked.status).toBe(429);
@@ -167,9 +173,11 @@ describe("sign-in over HTTP", () => {
     const before = await t.run(async (ctx) =>
       JSON.stringify(await ctx.db.query("operators").collect()),
     );
-    for (let i = 0; i < SIGN_IN_ATTEMPTS + 2; i++) {
-      expect((await post(t, `nobody${i}@example.com`, "wrong-pass")).status).toBe(401);
-    }
+    await expectWarnings(["User not found"], async () => {
+      for (let i = 0; i < SIGN_IN_ATTEMPTS + 2; i++) {
+        expect((await post(t, `nobody${i}@example.com`, "wrong-pass")).status).toBe(401);
+      }
+    });
     expect(
       await t.run(async (ctx) => JSON.stringify(await ctx.db.query("operators").collect())),
     ).toBe(before);

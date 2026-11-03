@@ -1,5 +1,6 @@
 // convex-test under Bun: Bun.Glob module maps instead of Vite's import.meta.glob.
 // (Two dots in the name keep the Convex bundler from pushing this file.)
+import { spyOn } from "bun:test";
 import { join } from "node:path";
 import type { UserIdentity } from "convex/server";
 import { convexTest } from "convex-test";
@@ -59,6 +60,30 @@ export async function asOperator(t: T, email: string) {
   );
   if (!op) throw new Error(`no Operator ${email}`);
   return t.withIdentity({ issuer: OPERATOR_ISSUER, subject: op.userId } as Partial<UserIdentity>);
+}
+
+/**
+ * Runs `step` with console.warn captured: each expected text must appear, and nothing else may.
+ * A test that triggers a warning on purpose asserts it instead of printing it.
+ */
+export async function expectWarnings<R>(expected: string[], step: () => Promise<R>): Promise<R> {
+  const warn = spyOn(console, "warn").mockImplementation(() => {});
+  let seen: string[];
+  let result: R;
+  try {
+    result = await step();
+  } finally {
+    seen = warn.mock.calls.map((call) => call.map(String).join(" "));
+    warn.mockRestore();
+  }
+  const unexpected = seen.filter((w) => !expected.some((e) => w.includes(e)));
+  const missing = expected.filter((e) => !seen.some((w) => w.includes(e)));
+  if (unexpected.length > 0 || missing.length > 0) {
+    throw new Error(
+      `warnings: unexpected ${JSON.stringify(unexpected)}, missing ${JSON.stringify(missing)}`,
+    );
+  }
+  return result;
 }
 
 export async function expectCode(p: Promise<unknown>, code: string) {

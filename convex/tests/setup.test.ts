@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { api, internal } from "../_generated/api";
-import { expectCode, makeTest, RECEIVER_ISSUER, setUp } from "./harness.setup";
+import { expectCode, expectWarnings, makeTest, RECEIVER_ISSUER, setUp } from "./harness.setup";
 
 describe("setup", () => {
   test("creates the Organization, config v1 and the first Operator once", async () => {
@@ -27,7 +27,9 @@ describe("setup", () => {
   test("can be retried after a failed sign-up", async () => {
     const t = makeTest();
     const args = { orgName: "Org", name: "A", email: "a@example.com", password: "short" };
-    await expect(t.action(internal.setup.init, args)).rejects.toThrow();
+    await expectWarnings(["Password is too short"], async () => {
+      await expect(t.action(internal.setup.init, args)).rejects.toThrow();
+    });
     await t.action(internal.setup.init, { ...args, password: "long-enough-1" });
     expect(await t.run((ctx) => ctx.db.query("operators").collect())).toHaveLength(1);
   });
@@ -39,12 +41,14 @@ describe("setup", () => {
       email: "first@example.com",
       password: "new-password-456",
     });
-    await expectCode(
-      t.action(internal.setup.resetPassword, {
-        email: "nobody@example.com",
-        password: "whatever-1",
-      }),
-      "NOT_FOUND",
+    await expectWarnings(["Reset Password: User not found"], () =>
+      expectCode(
+        t.action(internal.setup.resetPassword, {
+          email: "nobody@example.com",
+          password: "whatever-1",
+        }),
+        "NOT_FOUND",
+      ),
     );
   });
 });
