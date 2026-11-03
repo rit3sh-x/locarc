@@ -9,9 +9,10 @@ import {
 } from "./lib/config";
 import { bookValidator, healthStateValidator, reasonValidator } from "./lib/health";
 import { heartbeatValidator, positionFixValidator as position } from "./lib/heartbeat";
+import { actualUsageValidator } from "./lib/usage";
 
 /** What a Receiver's control doc says about the current Run (null when stopped). */
-export const controlRunValidator = v.object({
+const controlRunValidator = v.object({
   runId: v.id("runs"),
   number: v.number(),
   startsAt: v.number(),
@@ -25,7 +26,7 @@ export const controlRunValidator = v.object({
 });
 
 /** A command in a Receiver's control doc; the phone acks the highest seq it has run via sync. */
-export const commandValidator = v.object({
+const commandValidator = v.object({
   seq: v.number(),
   kind: v.literal("calibrate"),
   session: v.id("calibrationSessions"),
@@ -90,6 +91,8 @@ export default defineSchema({
     userId: v.string(),
     name: v.string(),
     email: v.string(),
+    // Password attempts in the current window; a successful sign-in clears it.
+    signInAttempts: v.optional(v.object({ count: v.number(), since: v.number() })),
   })
     .index("by_userId", ["userId"])
     .index("by_email", ["email"]),
@@ -99,9 +102,12 @@ export default defineSchema({
     expiresAt: v.number(),
     usedAt: v.union(v.number(), v.null()),
     createdBy: v.string(),
+    /** Absent for setup's first invite; removing this Operator deletes their unused invites. */
+    createdById: v.optional(v.id("operators")),
   })
     .index("by_tokenHash", ["tokenHash"])
-    .index("by_email", ["email"]),
+    .index("by_email", ["email"])
+    .index("by_createdById", ["createdById"]),
 
   // Cold: changes only on Operator action or pairing.
   receivers: defineTable({
@@ -363,6 +369,8 @@ export default defineSchema({
     promotedAt: v.union(v.number(), v.null()),
     checklist: v.union(v.null(), v.array(v.string())),
   }).index("by_status_and_versionCode", ["status", "versionCode"]),
+  // Singleton: Convex's month-to-date usage, refreshed every 30 minutes (convex/usage.ts).
+  convexUsage: defineTable(actualUsageValidator),
   pushSubscriptions: defineTable({
     operator: v.id("operators"),
     endpoint: v.string(),
@@ -385,10 +393,13 @@ export default defineSchema({
     latestVersion: v.string(),
     latestContext: v.string(),
     resolvedAt: v.union(v.number(), v.null()),
+    /** The Receiver whose crash opened this group (android only). */
+    reporter: v.optional(v.id("receivers")),
   })
     .index("by_fingerprint", ["fingerprint"])
     .index("by_lastAt", ["lastAt"])
-    .index("by_firstAt", ["firstAt"]),
+    .index("by_source_and_firstAt", ["source", "firstAt"])
+    .index("by_reporter_and_firstAt", ["reporter", "firstAt"]),
   fieldTests: defineTable({
     label: v.string(),
     freqHz: v.number(),

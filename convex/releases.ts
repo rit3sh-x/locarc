@@ -1,7 +1,9 @@
 import { v } from "convex/values";
 import type { Doc } from "./_generated/dataModel";
 import {
+  env,
   internalMutation,
+  internalQuery,
   type MutationCtx,
   mutation,
   type QueryCtx,
@@ -81,10 +83,20 @@ export const recordCandidate = internalMutation({
         reason: `versionCode ${args.versionCode} isn't newer than the promoted ${promoted.versionCode}.`,
       };
     }
-    for (const old of await ctx.db
+    const candidates = await ctx.db
       .query("releases")
       .withIndex("by_status_and_versionCode", (q) => q.eq("status", "candidate"))
-      .take(5)) {
+      .take(5);
+    // An older build arriving late must not replace a newer candidate (a re-run of the same one may).
+    const newest = Math.max(...candidates.map((c) => c.versionCode));
+    if (args.versionCode < newest) {
+      await ctx.storage.delete(args.storageId);
+      return {
+        ok: false as const,
+        reason: `versionCode ${args.versionCode} is older than the candidate ${newest}.`,
+      };
+    }
+    for (const old of candidates) {
       await ctx.storage.delete(old.storageId);
       await ctx.db.delete("releases", old._id);
     }
@@ -172,18 +184,36 @@ export const discard = mutation({
   },
 });
 
-/** For phones: a fresh URL for the promoted APK (they verify its SHA-256 before installing). */
+/** Where the promoted APK downloads from (phones verify its SHA-256 before installing). */
 export const downloadUrl = query({
-  args: {},
+  args: { authenticated: v.optional(v.boolean()) },
   returns: v.union(
     v.null(),
     v.object({ url: v.string(), versionCode: v.number(), sha256: v.string(), size: v.number() }),
   ),
-  handler: async (ctx) => {
+  handler: async (ctx, { authenticated }) => {
     await requireReceiver(ctx);
     const r = await latestPromoted(ctx);
-    const url = r && (await ctx.storage.getUrl(r.storageId));
-    return r && url ? { url, versionCode: r.versionCode, sha256: r.sha256, size: r.size } : null;
+    if (!r) return null;
+    // Current builds fetch through APK_PATH with their Receiver token, checked on every request.
+    // ponytail: builds from before 2026-11-03 send no flag and still get the bearer storage URL,
+    // which outlives a removal; drop this branch once every Receiver runs a newer build.
+    const url = authenticated
+      ? `${env.CONVEX_SITE_URL}${APK_PATH}`
+      : await ctx.storage.getUrl(r.storageId);
+    return url ? { url, versionCode: r.versionCode, sha256: r.sha256, size: r.size } : null;
+  },
+});
+
+export const APK_PATH = "/receiver/apk";
+
+/** The HTTP route's check: an active Receiver on its current pairing, and the APK it may fetch. */
+export const apkForReceiver = internalQuery({
+  args: {},
+  returns: v.union(v.null(), v.id("_storage")),
+  handler: async (ctx) => {
+    await requireReceiver(ctx);
+    return (await latestPromoted(ctx))?.storageId ?? null;
   },
 });
 

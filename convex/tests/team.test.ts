@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, setSystemTime, test } from "bun:test";
 import { api, components } from "../_generated/api";
 import { createAuth } from "../auth";
+import { SIGN_IN_ATTEMPTS, SIGN_IN_WINDOW_MS } from "../team";
 import { asOperator, expectCode, makeTest, setUp, type T } from "./harness.setup";
 
 const signUp = (t: T, token: string, email: string, password = "password-123") =>
@@ -132,5 +133,45 @@ describe("removing Operators", () => {
       first.mutation(api.team.removeOperator, { operatorId: ids["first@example.com"] as never }),
       "LAST_OPERATOR",
     );
+  });
+});
+
+describe("sign-in over HTTP", () => {
+  const post = (t: T, email: string, password: string) =>
+    t.fetch("/api/auth/sign-in/email", {
+      method: "POST",
+      headers: { "content-type": "application/json", origin: "http://localhost:5173" },
+      body: JSON.stringify({ email, password }),
+    });
+
+  test("an Operator account takes a fixed number of password attempts per window", async () => {
+    const t = makeTest();
+    await setUp(t);
+    for (let i = 0; i < SIGN_IN_ATTEMPTS; i++) {
+      expect((await post(t, "first@example.com", `wrong-pass-${i}`)).status).toBe(401);
+    }
+    // Counted before the password is checked: even the right one waits out the window.
+    const locked = await post(t, "First@Example.com", "password-123");
+    expect(locked.status).toBe(429);
+    expect(await locked.text()).toContain("Try again in 15 min");
+
+    setSystemTime(Date.now() + SIGN_IN_WINDOW_MS);
+    expect((await post(t, "first@example.com", "password-123")).status).toBe(200);
+    const op = await t.run((ctx) => ctx.db.query("operators").first());
+    expect(op?.signInAttempts).toBeUndefined();
+  });
+
+  test("guesses at an email that isn't an Operator write nothing", async () => {
+    const t = makeTest();
+    await setUp(t);
+    const before = await t.run(async (ctx) =>
+      JSON.stringify(await ctx.db.query("operators").collect()),
+    );
+    for (let i = 0; i < SIGN_IN_ATTEMPTS + 2; i++) {
+      expect((await post(t, `nobody${i}@example.com`, "wrong-pass")).status).toBe(401);
+    }
+    expect(
+      await t.run(async (ctx) => JSON.stringify(await ctx.db.query("operators").collect())),
+    ).toBe(before);
   });
 });

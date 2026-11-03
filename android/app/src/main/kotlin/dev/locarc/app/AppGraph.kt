@@ -151,8 +151,12 @@ class AppGraph(
             )
         _engine.value = e
         e.start()
-        conditions.start { e.onConditions(it) }
-        location.start { e.onLocation(it) }
+        // Location is granted after pairing, on the setup screen, so every conditions push starts the feed
+        // until it runs.
+        conditions.start {
+            e.onConditions(it)
+            location.start { fix -> e.onLocation(fix) }
+        }
         control.start(url, e)
         CrashReporter.flush(app) { e.reportError(it) }
         return e
@@ -161,8 +165,8 @@ class AppGraph(
     /** Removed on the website: stop, wipe the secret and go back to pairing. */
     fun forget() {
         control.stop()
-        location.stop()
         conditions.stop()
+        location.stop()
         _engine.value?.shutdown()
         _engine.value = null
         secrets.wipe()

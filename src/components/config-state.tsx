@@ -5,7 +5,7 @@ import { relative } from "../lib/time";
 type R = Pick<Doc<"receivers">, "status" | "configV" | "appliedV" | "rejected" | "configAt">;
 
 /** Applied, Pending, or Rejected: never mistake desired config for running config. */
-export function configState(r: R, now: number) {
+function configState(r: R, now: number) {
   if (r.status === "pending") return { tone: "muted", text: "Not paired yet" } as const;
   if (r.rejected && r.rejected.v === r.configV) {
     return { tone: "crit", text: `Rejected v${r.configV}: ${r.rejected.reason}` } as const;

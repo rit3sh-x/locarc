@@ -29,6 +29,11 @@ await $`git config core.hooksPath .githooks`.nothrow().quiet();
 const email = need("LOCARC_OPERATOR_EMAIL");
 
 const password = need("LOCARC_OPERATOR_PASSWORD");
+// The placeholder in .env.example is public, so it would be a known password on a deployment.
+if (password === "change-me-please") {
+  console.error("Choose your own LOCARC_OPERATOR_PASSWORD; the one in .env.example is public.");
+  process.exit(1);
+}
 
 if (resetPassword) {
   await $`bunx convex run ${target} setup:resetPassword ${JSON.stringify({ email, password })}`;

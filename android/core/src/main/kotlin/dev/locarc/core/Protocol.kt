@@ -317,9 +317,17 @@ fun syncReplyFromJson(value: JsonElement): SyncReply {
         fleet =
             o.obj("fleet")?.let { f ->
                 f.l("at")!! to
-                    f.getValue("items").jsonArray.map { m ->
+                    // Positions come from other phones: one that isn't a drawable point is skipped
+                    // rather than failing this phone's sync (NaN is outside every range).
+                    f.getValue("items").jsonArray.mapNotNull { m ->
                         val x = m.jsonObject
-                        FleetMember(x.s("receiver")!!, x.s("name")!!, x.d("lat")!!, x.d("lng")!!, x.d("accuracyM")!!, x.b("pinned")!!)
+                        val lat = x.d("lat")
+                        val lng = x.d("lng")
+                        val accuracyM = x.d("accuracyM")
+                        val receiver = x.s("receiver")
+                        if (receiver == null || lat == null || lng == null || accuracyM == null) return@mapNotNull null
+                        if (lat !in -90.0..90.0 || lng !in -180.0..180.0 || accuracyM.isNaN()) return@mapNotNull null
+                        FleetMember(receiver, x.s("name") ?: "", lat, lng, accuracyM, x.b("pinned") ?: false)
                     }
             },
     )

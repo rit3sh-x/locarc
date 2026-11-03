@@ -11,23 +11,36 @@ import { fail } from "./lib/errors";
 import { distanceM } from "./lib/geo";
 import { requireReceiver } from "./lib/guards";
 import { type Book, THRESHOLDS } from "./lib/health";
-import { heartbeatValidator, positionFixValidator } from "./lib/heartbeat";
-import { decodeReading } from "./lib/readingCodec";
-import { scanIndexAt } from "./lib/schedule";
-import { ensureScan, inRun } from "./runs";
+import { heartbeatValidator, type PositionFix, positionFixValidator } from "./lib/heartbeat";
+import { decodeReading, MAX_EMITTERS, type ReadingPayload } from "./lib/readingCodec";
+import { boundaryAt, closeDeadline, scanIndexAt } from "./lib/schedule";
+import { ensureScan, inRun, isSlot } from "./runs";
 import { closeScan } from "./scans";
 
 export const MAX_SYNC_BYTES = 256 * 1024;
 /** Readings with more clock doubt than this are excluded from Fixes. */
 export const UNALIGNED_MS = 500;
-
-/** A corrupt payload is still stored; its Scan's localization reports the failure. */
-function safeDecode(payload: ArrayBuffer) {
-  try {
-    return decodeReading(payload);
-  } catch {
-    return { slices: [], emitters: [] };
-  }
+/**
+ * What a phone sends besides Reading payloads stays small: a heartbeat is about 1 KB, and a
+ * day's outbox at the 5-minute cadence is 288 Readings. Anything bigger isn't from the app, and
+ * its heartbeat would be re-read by every Operator tab.
+ */
+const MAX_HEARTBEAT_CHARS = 16_384;
+const MAX_READINGS = 300;
+const MAX_CALIBRATION = 10;
+const MAX_FAULT_CODES = 32;
+/**
+ * A position every phone and the map can draw: finite and on Earth. A phone's values are relayed
+ * to every other phone, so one bad fix must never reach them.
+ */
+export function validFix(p: PositionFix | null | undefined): p is PositionFix {
+  return (
+    !!p &&
+    [p.lat, p.lng, p.accuracyM, p.at].every(Number.isFinite) &&
+    Math.abs(p.lat) <= 90 &&
+    Math.abs(p.lng) <= 180 &&
+    p.accuracyM >= 0
+  );
 }
 
 /** A pinned Receiver whose GPS stays > 100 m (beyond its accuracy) from the pin for 5 min. */
@@ -74,16 +87,50 @@ async function storeReading(
   receiver: Doc<"receivers">,
   r: typeof readingValidator.type,
   now: number,
-): Promise<{ outcome: typeof outcomeValidator.type; run?: Doc<"runs"> }> {
+): Promise<{
+  outcome: typeof outcomeValidator.type;
+  run?: Doc<"runs">;
+  payload?: ReadingPayload;
+}> {
+  // A Reading names a whole-numbered Scan slot; any other k would open a Scan of its own.
+  if (!isSlot(r.k)) return { outcome: "dropped" };
+  const numbers = [
+    r.lnaDb,
+    r.vgaDb,
+    r.ppm,
+    r.windowMs,
+    r.passes,
+    r.fixPasses,
+    r.clockUncertaintyMs,
+  ];
+  if (!numbers.every(Number.isFinite)) return { outcome: "dropped" };
+  // The app's version and stop reasons are short; longer text isn't from the app.
+  if (r.appVersion.length > 40 || (r.stopReason?.length ?? 0) > 80) return { outcome: "dropped" };
   const run = await ctx.db.get("runs", r.runId);
   if (!run) return { outcome: "dropped" };
-  // A sync can beat the scheduler to a boundary; only a slot that has begun can exist.
-  const begun = run.endedAt === null && r.k <= scanIndexAt(run.startedAt, run.periodMs, now);
+  // Only a payload the codec reads, no bigger than a phone sends, is kept: one unreadable
+  // Reading would void its whole Scan, and oversized ones would stall the purge.
+  let payload: ReadingPayload;
+  try {
+    payload = decodeReading(r.payload);
+  } catch {
+    return { outcome: "dropped" };
+  }
+  if (payload.emitters.length > MAX_EMITTERS || payload.slices.length > slices(run.plan).length) {
+    return { outcome: "dropped" };
+  }
+  // A sync can beat the scheduler to a boundary, but only a slot still open for uploads is made
+  // here: older ones were the scheduler's and may since have been purged.
+  const mayCreate =
+    run.endedAt === null &&
+    r.k <= scanIndexAt(run.startedAt, run.periodMs, now) &&
+    closeDeadline(boundaryAt(run.startedAt, run.periodMs, r.k), run.periodMs) > now &&
+    inRun(run, r.k);
   const scan =
     (await ctx.db
       .query("scans")
       .withIndex("by_run_and_k", (q) => q.eq("run", run._id).eq("k", r.k))
-      .unique()) ?? (begun && inRun(run, r.k) ? await ensureScan(ctx, run, r.k) : null);
+      .unique()) ?? (mayCreate ? await ensureScan(ctx, run, r.k) : null);
   if (!scan || scan.state === "discarded") return { outcome: "dropped" };
 
   const existing = await ctx.db
@@ -110,8 +157,8 @@ async function storeReading(
     passes: r.passes,
     fixPasses: r.fixPasses,
     stopReason: r.stopReason,
-    start: r.start,
-    end: r.end,
+    start: validFix(r.start) ? r.start : null,
+    end: validFix(r.end) ? r.end : null,
     clockUncertaintyMs: r.clockUncertaintyMs,
     late,
     // Clock doubt over 5% of the Fix window: its Fix power may not cover everyone's seconds.
@@ -121,7 +168,7 @@ async function storeReading(
   });
   if (late) {
     await ctx.db.patch("scans", scan._id, { late: scan.late + 1 });
-    return { outcome: "late" };
+    return { outcome: "late", payload };
   }
   const reportedBy = [...scan.reportedBy, receiver._id];
   await ctx.db.patch("scans", scan._id, {
@@ -132,7 +179,7 @@ async function storeReading(
   if (scan.expected.length > 0 && scan.expected.every((id) => reportedBy.includes(id))) {
     await closeScan(ctx, scan._id);
   }
-  return { outcome: "stored", run };
+  return { outcome: "stored", run, payload };
 }
 
 /** The phone's one write: Readings, position, heartbeat and acks, idempotent on resend. */
@@ -207,16 +254,23 @@ export const sync = mutation({
     if (readings.reduce((n, r) => n + r.payload.byteLength, 0) > MAX_SYNC_BYTES) {
       fail("VALUE_OUT_OF_RANGE", "Send at most 256 KB of Readings per sync.");
     }
+    if (
+      readings.length > MAX_READINGS ||
+      (args.calibration?.length ?? 0) > MAX_CALIBRATION ||
+      Object.keys(args.heartbeat.hackrf.faults).length > MAX_FAULT_CODES ||
+      JSON.stringify(args.heartbeat).length > MAX_HEARTBEAT_CHARS
+    ) {
+      fail("VALUE_OUT_OF_RANGE", "That sync is larger than a phone sends.");
+    }
 
     const outcomes = [];
     const stored: { partial: boolean; clippedHz: number | null }[] = [];
     for (const r of readings) {
-      const { outcome, run } = await storeReading(ctx, receiver, r, now);
+      const { outcome, run, payload } = await storeReading(ctx, receiver, r, now);
       outcomes.push({ runId: r.runId, k: r.k, outcome });
       // Only new on-time Readings feed health; resends and late ones were counted already.
-      if (!run) continue;
+      if (!run || !payload) continue;
       // Health tracks clipping per Reading: "gain too high at <the clipped frequency>".
-      const payload = safeDecode(r.payload);
       const clippedEmitter = payload.emitters.find((e) => e.clippedFix);
       const clippedSlice = payload.slices.findIndex((s) => s.clippedFix);
       const slice = clippedSlice >= 0 ? slices(run.plan)[clippedSlice] : undefined;
@@ -248,12 +302,19 @@ export const sync = mutation({
       .withIndex("by_receiver", (q) => q.eq("receiver", receiver._id))
       .unique();
     if (status) {
-      const position =
-        args.position && (!status.position || args.position.at >= status.position.at)
-          ? args.position
-          : status.position;
-      if (position && receiver.config.position.mode === "live") {
+      // A fix is stored no later than now: a time ahead (a phone's clock off, or on purpose) would
+      // otherwise outrank every fix after it.
+      const fix = validFix(args.position)
+        ? { ...args.position, at: Math.min(args.position.at, now) }
+        : null;
+      // A stored fix that no longer passes (kept before these checks) gives way to the next one.
+      const kept = validFix(status.position) && status.position.at <= now ? status.position : null;
+      const position = fix && (!kept || fix.at >= kept.at) ? fix : kept;
+      if (receiver.config.position.mode === "live" && position) {
         await updateFleet(ctx, receiver, { ...position, pinned: false }, now);
+      } else if (receiver.config.position.mode === "live" && status.position) {
+        // A stored fix that no longer passes leaves the phones' map until a good one arrives.
+        await updateFleet(ctx, receiver, null, now);
       }
       let book: Book = { ...status.book };
       for (const r of stored) {
@@ -266,7 +327,9 @@ export const sync = mutation({
       if ((hb.hackrf.faults.POWER_FLAPPING ?? 0) > 0) book.flappingAt = now;
       book = trackDrift(book, receiver, position, now);
       book = await rearmDeadMan(ctx, receiver._id, book);
-      const faults = Object.entries(hb.hackrf.faults).filter(([, n]) => n > 0);
+      const faults = Object.entries(hb.hackrf.faults).filter(
+        ([, n]) => Number.isFinite(n) && n > 0,
+      );
       if (faults.length > 0) {
         const text = faults.map(([code, n]) => `${code} ×${n}`).join(", ");
         await logEvent(
@@ -287,7 +350,12 @@ export const sync = mutation({
       });
     }
 
-    for (const m of args.calibration ?? []) await recordMeasurement(ctx, receiver._id, m);
+    // A non-finite measurement would turn every participant's proposed offset into NaN.
+    for (const m of args.calibration ?? []) {
+      if (Number.isFinite(m.powerDbm) && Number.isFinite(m.freqOffsetHz)) {
+        await recordMeasurement(ctx, receiver._id, m);
+      }
+    }
     for (const e of (args.errors ?? []).slice(0, 10)) {
       await recordError(
         ctx,
@@ -296,6 +364,7 @@ export const sync = mutation({
           source: "android",
           version: hb.appVersion,
           context: `${receiver.name}: ${e.context}`,
+          reporter: receiver._id,
         },
         now,
       );

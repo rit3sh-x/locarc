@@ -33,7 +33,7 @@ import { SignInPage } from "./pages/sign-in";
 import { TeamPage } from "./pages/team";
 import { WatchlistPage } from "./pages/watchlist";
 
-export type RouterContext = { auth: { isAuthenticated: boolean } };
+type RouterContext = { auth: { isAuthenticated: boolean } };
 
 const root = createRootRouteWithContext<RouterContext>()({ component: Outlet });
 
@@ -152,7 +152,7 @@ const diagnostics = createRoute({
   component: DiagnosticsPage,
 });
 
-export const routeTree = root.addChildren([
+const routeTree = root.addChildren([
   signIn,
   invite,
   reset,

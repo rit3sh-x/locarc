@@ -56,6 +56,7 @@ import type * as setup from "../setup.js";
 import type * as sync from "../sync.js";
 import type * as team from "../team.js";
 import type * as tests_seed from "../tests/seed.js";
+import type * as usage from "../usage.js";
 import type * as watchlist from "../watchlist.js";
 
 import type {
@@ -113,6 +114,7 @@ declare const fullApi: ApiFromModules<{
   sync: typeof sync;
   team: typeof team;
   "tests/seed": typeof tests_seed;
+  usage: typeof usage;
   watchlist: typeof watchlist;
 }>;
 

@@ -168,7 +168,14 @@ function ReadingRow({
   reading: Doc<"readings"> & { name: string };
   plan: Doc<"runs">["plan"];
 }) {
-  const { slices: floors, emitters } = decodeReading(r.payload);
+  let decoded: ReturnType<typeof decodeReading>;
+  try {
+    decoded = decodeReading(r.payload);
+  } catch {
+    // Kept from before sync refused unreadable payloads; the rest of the Scan still shows.
+    return <li className="px-3 py-2 text-sm text-warn">{r.name}: unreadable Reading</li>;
+  }
+  const { slices: floors, emitters } = decoded;
   const sliceList = slices(plan);
   const clipped = floors.filter((s) => s.clippedFix).length;
   const flags = [

@@ -11,4 +11,5 @@ crons.hourly(
   internal.errors.harvestFromCron,
   {},
 );
+crons.interval("read real usage", { minutes: 30 }, internal.usage.refresh, {});
 export default crons;

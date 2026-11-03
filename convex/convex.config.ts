@@ -12,6 +12,8 @@ const app = defineApp({
     VAPID_PRIVATE_KEY: v.string(),
     VAPID_SUBJECT: v.string(),
     IS_TEST: v.optional(v.string()),
+    // A deploy key with only deployment:usage:view, for the usage meter's real figures.
+    USAGE_READ_KEY: v.optional(v.string()),
   },
 });
 app.use(betterAuth);

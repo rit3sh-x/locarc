@@ -22,5 +22,8 @@ export async function requireReceiver(ctx: QueryCtx | MutationCtx): Promise<Doc<
   const id = ctx.db.normalizeId("receivers", identity.subject);
   const receiver = id ? await ctx.db.get("receivers", id) : null;
   if (receiver?.status !== "active") fail("REVOKED");
+  // A token from an earlier pairing: the phone re-mints from its secret, which a re-pair has
+  // rotated, so the replaced phone gets REVOKED there and the current one carries on.
+  if (identity.pairedAt !== receiver.pairedAt) fail("UNAUTHENTICATED");
   return receiver;
 }

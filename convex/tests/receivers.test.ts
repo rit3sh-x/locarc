@@ -1,12 +1,8 @@
 import { afterEach, describe, expect, setSystemTime, test } from "bun:test";
 import { healthyHeartbeat } from "@/scripts/sim/heartbeat";
 import { api } from "../_generated/api";
-import type { Id } from "../_generated/dataModel";
 import { formatPairingCode } from "../lib/pairing";
-import { expectCode, makeTest, RECEIVER_ISSUER, setUp, type T } from "./harness.setup";
-
-const asReceiver = (t: T, id: Id<"receivers">) =>
-  t.withIdentity({ issuer: RECEIVER_ISSUER, subject: id });
+import { asReceiver, expectCode, makeTest, setUp } from "./harness.setup";
 
 afterEach(() => setSystemTime());
 

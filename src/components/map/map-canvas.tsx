@@ -254,7 +254,10 @@ export default function MapCanvas(props: MapCanvasProps) {
       fitted.current = true;
       const bounds = new LngLatBounds();
 
-      for (const p of points) bounds.extend([p.lng, p.lat]);
+      // MapLibre throws on a point off the globe; one stored before sync checked positions is skipped.
+      for (const p of points) {
+        if (Math.abs(p.lat) <= 90 && Math.abs(p.lng) <= 180) bounds.extend([p.lng, p.lat]);
+      }
       m.fitBounds(bounds, { padding: 48, maxZoom: 15, duration: 0 });
     }
   }, [ready, props]);

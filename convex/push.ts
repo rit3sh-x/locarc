@@ -81,7 +81,12 @@ export const forAlert = internalQuery({
   handler: async (ctx, { alertId }) => {
     const alert = await ctx.db.get("alerts", alertId);
     if (!alert) return null;
-    return { alert, subscriptions: await ctx.db.query("pushSubscriptions").take(200) };
+    // Only current Operators' browsers: a subscription outliving its Operator gets nothing.
+    const subscriptions = [];
+    for (const s of await ctx.db.query("pushSubscriptions").take(200)) {
+      if (await ctx.db.get("operators", s.operator)) subscriptions.push(s);
+    }
+    return { alert, subscriptions };
   },
 });
 
@@ -132,6 +137,10 @@ export const send = internalAction({
             Urgency: "high",
           },
           body: (await encryptPayload(payload, { p256dh: s.p256dh, auth: s.auth })) as BodyInit,
+          // Push services answer directly; a redirect or a stalled endpoint is not one, and must not
+          // hold up the alerts behind it.
+          redirect: "manual",
+          signal: AbortSignal.timeout(5_000),
         });
         if (res.status === 404 || res.status === 410) {
           await ctx.runMutation(internal.push.drop, { endpoint: s.endpoint });

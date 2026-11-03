@@ -160,9 +160,12 @@ export async function ensureScan(ctx: MutationCtx, run: Doc<"runs">, k: number) 
   return (await ctx.db.get("scans", scanId)) as Doc<"scans">;
 }
 
+/** A Scan slot index: a whole number from 0 (Convex keys -0 apart from 0). */
+export const isSlot = (k: number) => Number.isSafeInteger(k) && k >= 0 && !Object.is(k, -0);
+
 /** Whether boundary k belongs to the Run (bursts stop scheduling at their end). */
 export const inRun = (run: Doc<"runs">, k: number) =>
-  k >= 0 &&
+  isSlot(k) &&
   (run.burstEndsAt === null || boundaryAt(run.startedAt, run.periodMs, k) < run.burstEndsAt);
 
 export const boundary = internalMutation({

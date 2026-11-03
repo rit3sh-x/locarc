@@ -36,7 +36,7 @@ export function makeTest() {
 
 export type T = ReturnType<typeof makeTest>;
 
-export const OPERATOR_ISSUER = SITE;
+const OPERATOR_ISSUER = SITE;
 export const RECEIVER_ISSUER = `${SITE}/receiver`;
 
 /** Runs the real setup path and returns a client signed in as the first Operator. */
@@ -82,8 +82,30 @@ export async function advance(t: T, ms: number) {
   }
 }
 
-export const asReceiver = (t: T, id: string) =>
-  t.withIdentity({ issuer: RECEIVER_ISSUER, subject: id });
+/**
+ * A Receiver as its current JWT presents it: the claims carry the pairing it was minted for, read
+ * at call time, so a re-pair leaves earlier identities stale exactly as it does real tokens.
+ */
+export function asReceiver(t: T, id: string) {
+  type Bound = ReturnType<T["withIdentity"]>;
+  const bound = async () => {
+    const pairedAt = await t.run(async (ctx) => {
+      const rid = ctx.db.normalizeId("receivers", id);
+      return (rid && (await ctx.db.get("receivers", rid))?.pairedAt) ?? null;
+    });
+    return t.withIdentity({ issuer: RECEIVER_ISSUER, subject: id, pairedAt });
+  };
+  const call =
+    (kind: "query" | "mutation" | "action" | "fetch") =>
+    async (...args: unknown[]) =>
+      ((await bound())[kind] as (...a: unknown[]) => Promise<unknown>)(...args);
+  return {
+    query: call("query") as Bound["query"],
+    mutation: call("mutation") as Bound["mutation"],
+    action: call("action") as Bound["action"],
+    fetch: call("fetch") as Bound["fetch"],
+  };
+}
 
 type PositionFix = { lat: number; lng: number; accuracyM: number; at: number };
 

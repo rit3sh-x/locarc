@@ -9,8 +9,8 @@ import { mulberry32, receivedPowerDbm } from "../lib/propagation";
 import type { EmitterRecord } from "../lib/readingCodec";
 import {
   advance,
+  asReceiver,
   makeTest,
-  RECEIVER_ISSUER,
   setUp,
   type T,
   testReading,
@@ -48,7 +48,7 @@ afterEach(() => {
   setSystemTime();
 });
 
-const rx = (t: T, id: Id<"receivers">) => t.withIdentity({ issuer: RECEIVER_ISSUER, subject: id });
+const rx = asReceiver;
 
 const heardAt = (i: number) =>
   receivedPowerDbm({
@@ -205,15 +205,41 @@ test("a Scan with 400 Emitters still closes", async () => {
   expect(scan).toMatchObject({ state: "done", heard: 400, located: 400 });
 }, 60_000);
 
-test("an unreadable payload fails only its Scan", async () => {
+test("an unreadable payload is refused at sync; the Scan localizes from the others", async () => {
   const t = makeTest();
   await scene(t, (i) => ({
     emitters: [testRecord(TX.freqHz, heardAt(i))],
     payload: i === 1 ? Uint8Array.of(9, 0, 0).buffer : undefined,
   }));
+  // R1 never reported, so the Scan closes at its deadline with the other five.
+  await advance(t, 6 * 60_000);
   const scan = await t.run((ctx) => ctx.db.query("scans").first());
-  expect(scan).toMatchObject({ state: "failed" });
-  expect(scan?.reason).toContain("unsupported Reading codec version 9");
-  const errors = await t.run((ctx) => ctx.db.query("errors").collect());
-  expect(errors.map((e) => e.source)).toEqual(["server"]);
+  expect(scan).toMatchObject({ state: "done", reported: 5, located: 1 });
+  expect(await t.run((ctx) => ctx.db.query("readings").collect())).toHaveLength(5);
+  expect(await t.run((ctx) => ctx.db.query("errors").collect())).toEqual([]);
+});
+
+test("an unreadable Reading stored before sync checked them is skipped, not fatal", async () => {
+  const t = makeTest();
+  const { ids } = await scene(t, (i) => ({
+    emitters: [testRecord(TX.freqHz, heardAt(i))],
+    payload: i === 1 ? Uint8Array.of(1, 0, 0).buffer : undefined,
+  }));
+  // Plant the row sync would now refuse, as an older deployment stored it.
+  await t.run(async (ctx) => {
+    const scan = await ctx.db.query("scans").first();
+    const kept = await ctx.db.query("readings").first();
+    if (!scan || !kept) throw new Error("no Scan");
+    const { _id, _creationTime, ...row } = kept;
+    await ctx.db.insert("readings", {
+      ...row,
+      receiver: ids[1] as Id<"receivers">,
+      payload: Uint8Array.of(1, 0, 0).buffer,
+    });
+  });
+  await advance(t, 6 * 60_000);
+  expect(await t.run((ctx) => ctx.db.query("scans").first())).toMatchObject({
+    state: "done",
+    located: 1,
+  });
 });

@@ -3,7 +3,6 @@ import { cn } from "cn";
 import type { ReactNode } from "react";
 
 export const Dialog = D.Root;
-export const DialogTrigger = D.Trigger;
 export const DialogClose = D.Close;
 
 export function DialogContent({

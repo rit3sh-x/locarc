@@ -258,11 +258,21 @@ async function localizeScan(input: Inputs, lookup: SpanLookup) {
     return p !== undefined && p.missed !== null && p.missed < LEAVES_AFTER_MISSED;
   };
   const watchByName = new Map(input.watch.map((w) => [w.freqHz, w]));
+  // Each Reading decodes alone: one unreadable payload (stored before sync checked them) must
+  // not void the others.
+  const readings = input.readings.flatMap((r) => {
+    try {
+      return [{ ...r, payload: decodeReading(r.payload) }];
+    } catch (e) {
+      console.warn(`Skipped ${r.name}'s unreadable Reading: ${(e as Error).message}`);
+      return [];
+    }
+  });
   const { emitters, reason } = buildEmitters({
     startsAt: at,
     plan,
     pathLossN: input.pathLossN,
-    readings: input.readings.map((r) => ({ ...r, payload: decodeReading(r.payload) })),
+    readings,
     names: {
       watch: input.watch.map((w) => w.freqHz),
       previous: previous.map((p) => ({ freqHz: p.ch * raster, missed: p.missed })),
@@ -295,7 +305,7 @@ async function localizeScan(input: Inputs, lookup: SpanLookup) {
     });
   });
 
-  const receivers = input.readings.map((r) => ({ id: r.receiver, name: r.name }));
+  const receivers = readings.map((r) => ({ id: r.receiver, name: r.name }));
   const board = nextBoard({
     at,
     periodMs: input.run.periodMs,

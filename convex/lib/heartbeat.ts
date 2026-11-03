@@ -39,7 +39,7 @@ export const thermalValidator = v.union(
 
 /** Phone settings a Receiver needs to run unattended; missing ones never stop it scanning. */
 export const SETUP_GAPS = {
-  backgroundLocation: 'location "Allow all the time"',
+  backgroundLocation: 'precise location "Allow all the time"',
   batteryRestrictions: "battery restrictions on",
   usbAlwaysOpen: '"Always open Locarc" for the HackRF',
   notifications: "notifications off",

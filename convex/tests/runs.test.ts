@@ -3,7 +3,7 @@ import { healthyHeartbeat } from "@/scripts/sim/heartbeat";
 import { api, internal } from "../_generated/api";
 import type { Id } from "../_generated/dataModel";
 import { ORG_CONFIG_DEFAULTS } from "../lib/config";
-import { makeTest, RECEIVER_ISSUER, setUp, type T, testReading } from "./harness.setup";
+import { asReceiver, makeTest, setUp, type T, testReading } from "./harness.setup";
 
 const START = Date.parse("2026-10-18T12:00:30Z");
 const RUN0 = Date.parse("2026-10-18T12:01:00Z");
@@ -43,7 +43,7 @@ async function fleet(t: T, names: string[], { positioned = true } = {}) {
   return { op, ids };
 }
 
-const rx = (t: T, id: Id<"receivers">) => t.withIdentity({ issuer: RECEIVER_ISSUER, subject: id });
+const rx = asReceiver;
 
 function reading(
   runId: Id<"runs">,

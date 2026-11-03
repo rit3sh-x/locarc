@@ -28,16 +28,22 @@ export const pair = action({
     { code },
   ): Promise<TokenResult & { receiverId: Id<"receivers">; name: string; secret: string }> => {
     const secret = randomToken(32);
-    const { receiverId, name }: { receiverId: Id<"receivers">; name: string } =
-      await ctx.runMutation(internal.receiverAuth.redeem, {
+    const {
+      receiverId,
+      name,
+      pairedAt,
+    }: { receiverId: Id<"receivers">; name: string; pairedAt: number } = await ctx.runMutation(
+      internal.receiverAuth.redeem,
+      {
         codeHash: await sha256Hex(normalizePairingCode(code)),
         secretHash: await sha256Hex(secret),
-      });
+      },
+    );
     return {
       receiverId,
       name,
       secret,
-      ...(await mintReceiverToken(receiverId, env.RECEIVER_JWT_PRIVATE_KEY)),
+      ...(await mintReceiverToken(receiverId, pairedAt, env.RECEIVER_JWT_PRIVATE_KEY)),
     };
   },
 });
@@ -46,21 +52,23 @@ export const token = action({
   args: { secret: v.string() },
   returns: tokenResult,
   handler: async (ctx, { secret }): Promise<TokenResult> => {
-    const receiverId: Id<"receivers"> | null = await ctx.runQuery(
+    const active: { receiverId: Id<"receivers">; pairedAt: number } | null = await ctx.runQuery(
       internal.receiverAuth.activeBySecret,
-      {
-        secretHash: await sha256Hex(secret),
-      },
+      { secretHash: await sha256Hex(secret) },
     );
-    if (!receiverId) fail("REVOKED", "This Receiver was removed or re-paired. Pair it again.");
-    return await mintReceiverToken(receiverId, env.RECEIVER_JWT_PRIVATE_KEY);
+    if (!active) fail("REVOKED", "This Receiver was removed or re-paired. Pair it again.");
+    return await mintReceiverToken(
+      active.receiverId,
+      active.pairedAt,
+      env.RECEIVER_JWT_PRIVATE_KEY,
+    );
   },
 });
 
 /** Expired and used codes fail identically. Redeeming rotates the secret (re-pair cuts the old phone off). */
 export const redeem = internalMutation({
   args: { codeHash: v.string(), secretHash: v.string() },
-  returns: v.object({ receiverId: v.id("receivers"), name: v.string() }),
+  returns: v.object({ receiverId: v.id("receivers"), name: v.string(), pairedAt: v.number() }),
   handler: async (ctx, { codeHash, secretHash }) => {
     const now = Date.now();
     const code = await ctx.db
@@ -95,18 +103,20 @@ export const redeem = internalMutation({
         book,
       });
     }
-    return { receiverId: receiver._id, name: receiver.name };
+    return { receiverId: receiver._id, name: receiver.name, pairedAt: now };
   },
 });
 
 export const activeBySecret = internalQuery({
   args: { secretHash: v.string() },
-  returns: v.union(v.null(), v.id("receivers")),
+  returns: v.union(v.null(), v.object({ receiverId: v.id("receivers"), pairedAt: v.number() })),
   handler: async (ctx, { secretHash }) => {
     const receiver = await ctx.db
       .query("receivers")
       .withIndex("by_secretHash", (q) => q.eq("secretHash", secretHash))
       .unique();
-    return receiver?.status === "active" ? receiver._id : null;
+    return receiver?.status === "active" && receiver.pairedAt !== null
+      ? { receiverId: receiver._id, pairedAt: receiver.pairedAt }
+      : null;
   },
 });

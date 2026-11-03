@@ -13,7 +13,7 @@ const TONE: Record<HealthState, string> = {
   paused: "text-muted border-line",
 };
 
-export const DOT: Record<HealthState, string> = {
+const DOT: Record<HealthState, string> = {
   scanning: "bg-ok",
   idle: "bg-off",
   awaiting_pairing: "bg-accent",

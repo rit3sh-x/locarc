@@ -56,7 +56,7 @@ export const upsert = mutation({
     const operator = await requireOperator(ctx);
     const name = args.name.trim();
     if (!name) fail("VALUE_OUT_OF_RANGE", "Give the Channel a name.");
-    if (args.freqHz < 1e6 || args.freqHz > 6000e6)
+    if (!(args.freqHz >= 1e6 && args.freqHz <= 6000e6))
       fail("VALUE_OUT_OF_RANGE", "Use a frequency within 1–6000 MHz.");
     const { version } = await currentConfig(ctx);
     const freqHz = snapToRaster(args.freqHz, version.values.rasterHz);

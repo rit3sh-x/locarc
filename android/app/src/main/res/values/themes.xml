@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- The website's page colour, so launch shows no flash before Compose draws. -->
+    <color name="window">#F3F5F7</color>
+    <style name="Theme.Locarc" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">@color/window</item>
+    </style>
+</resources>

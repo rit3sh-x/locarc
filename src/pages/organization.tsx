@@ -38,10 +38,11 @@ import {
 } from "../lib/cadence";
 import { orgEffects } from "../lib/configEffects";
 import { dateTime } from "../lib/time";
-import { pct, useUsage } from "../lib/usage";
+import { count, pct, useUsage } from "../lib/usage";
 import { Section } from "./settings";
 
-type Editor = "sweep" | "environment" | "reference";
+/** One editor per tile, each changing only that tile's values. */
+type Editor = "segments" | "raster" | "cadence" | "environment" | "reference";
 type Pending = { values: OrgConfig; baseV: number; title: string; restoreV?: number };
 type Versions = FunctionReturnType<typeof api.orgConfig.versions>;
 
@@ -106,11 +107,11 @@ export function OrganizationPage() {
       <h1 className="sr-only">Organization</h1>
       <LearningBanner />
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-5">
-        {tile("sweep", "Sweep plan", d.sweepPlan, `${formatSeconds(passMs(c))} per pass`, [
+        {tile("segments", "Sweep plan", d.sweepPlan, `${formatSeconds(passMs(c))} per pass`, [
           "segments",
         ])}
         {tile(
-          "sweep",
+          "raster",
           "Channel raster",
           d.raster,
           `${channels.toLocaleString()} Channels in the plan`,
@@ -118,10 +119,10 @@ export function OrganizationPage() {
           true,
         )}
         {tile(
-          "sweep",
+          "cadence",
           "Cadence",
           d.cadence,
-          usage ? `≈${Math.round(usage.calls / 1000)}k calls a month` : "",
+          usage ? `≈${count(usage.calls)} calls a month` : "",
           ["cadence"],
           true,
         )}
@@ -160,6 +161,7 @@ export function OrganizationPage() {
               {usage ? (
                 <span className={usage.warn ? "text-warn" : ""}>
                   {pct(usage.pct.calls)} of calls · {pct(usage.pct.io)} of I/O ·{" "}
+                  {usage.egressBytes !== null && `${pct(usage.pct.egress)} of egress · `}
                   {pct(usage.pct.storage)} of storage
                 </span>
               ) : (
@@ -206,12 +208,16 @@ function ConfigEditor({
   const reset = (keys: (keyof OrgConfig)[]) =>
     setDraft({ ...draft, ...Object.fromEntries(keys.map((k) => [k, ORG_CONFIG_DEFAULTS[k]])) });
   const keys: Record<Editor, (keyof OrgConfig)[]> = {
-    sweep: ["segments", "rasterHz", "cadence"],
+    segments: ["segments"],
+    raster: ["rasterHz"],
+    cadence: ["cadence"],
     environment: ["environment"],
     reference: ["referenceHz"],
   };
   const title = {
-    sweep: "Sweep plan",
+    segments: "Sweep plan",
+    raster: "Channel raster",
+    cadence: "Cadence",
     environment: "Propagation environment",
     reference: "Calibration reference",
   }[editor];
@@ -228,22 +234,37 @@ function ConfigEditor({
       }}
     >
       <p className="font-medium">{title}</p>
-      {editor === "sweep" && (
+      {editor === "segments" && (
+        <SegmentsEditor segments={draft.segments} onChange={(segments) => set({ segments })} />
+      )}
+      {editor === "raster" && (
+        <Label>
+          <span className="sr-only">Channel raster</span>
+          <select
+            className="h-9 rounded-md border border-line bg-surface px-2"
+            value={draft.rasterHz}
+            onChange={(e) => set({ rasterHz: Number(e.target.value) as 12_500 | 25_000 })}
+          >
+            <option value={12_500}>12.5 kHz</option>
+            <option value={25_000}>25 kHz</option>
+          </select>
+        </Label>
+      )}
+      {(editor === "segments" || editor === "raster") && (
+        <p className="text-sm" data-testid="sweep-effects">
+          <span className="num">{Math.round(planWidthHz(draft) / 1e6).toLocaleString()}</span> MHz ·{" "}
+          <span className="num">{formatSeconds(passMs(draft))}</span> per pass ·{" "}
+          <span className="num">{passesInFixWindow(draft)}</span> passes in the Fix window ·{" "}
+          <span className="num">
+            {Math.round(planWidthHz(draft) / draft.rasterHz).toLocaleString()}
+          </span>{" "}
+          Channels
+        </p>
+      )}
+      {editor === "cadence" && (
         <>
-          <SegmentsEditor segments={draft.segments} onChange={(segments) => set({ segments })} />
           <Label>
-            Channel raster
-            <select
-              className="h-9 rounded-md border border-line bg-surface px-2"
-              value={draft.rasterHz}
-              onChange={(e) => set({ rasterHz: Number(e.target.value) as 12_500 | 25_000 })}
-            >
-              <option value={12_500}>12.5 kHz</option>
-              <option value={25_000}>25 kHz</option>
-            </select>
-          </Label>
-          <Label>
-            Cadence
+            <span className="sr-only">Cadence</span>
             <select
               className="h-9 rounded-md border border-line bg-surface px-2"
               value={cadenceKey(draft.cadence)}
@@ -280,14 +301,10 @@ function ConfigEditor({
               </select>
             </Label>
           )}
-          <p className="text-sm" data-testid="sweep-effects">
-            <span className="num">{Math.round(planWidthHz(draft) / 1e6).toLocaleString()}</span> MHz
-            · <span className="num">{formatSeconds(passMs(draft))}</span> per pass ·{" "}
-            <span className="num">{passesInFixWindow(draft)}</span> passes in the Fix window ·{" "}
-            <span className="num">
-              {Math.round(planWidthHz(draft) / draft.rasterHz).toLocaleString()}
-            </span>{" "}
-            Channels
+          <p className="text-sm text-muted">
+            Receivers listen for{" "}
+            <span className="num">{formatSeconds(listeningWindowMs(periodMs(draft.cadence)))}</span>{" "}
+            of each Scan.
           </p>
         </>
       )}

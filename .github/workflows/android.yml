@@ -1,10 +1,10 @@
 name: android
 
-# The build itself is `bun run build:android` (scripts/build-android.ts), so it runs the same way
-# locally; this workflow only installs the toolchain. Every Android change is checked (ktlint, the
-# :core JVM tests) and built as a debug APK, uploaded as the `app-debug` artifact. On main, a
-# signed release APK is then published to Convex as a release candidate; promotion happens in
-# Settings → Releases.
+# Run the same Android build locally with `bun run build:android`.
+# CI installs the toolchain, runs ktlint and :core JVM tests, and builds a debug APK
+# for every Android change, uploaded as the `app-debug` artifact.
+# On main, it also publishes a signed release APK to Convex as a release candidate.
+# Promote release candidates from Settings → Releases.
 on:
   pull_request:
     paths: &paths
@@ -88,6 +88,8 @@ jobs:
 
       - uses: android-actions/setup-android@v4
       - uses: gradle/actions/setup-gradle@v6
+        with:
+          cache-read-only: true
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.4.3

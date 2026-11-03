@@ -1,6 +1,6 @@
 import { v } from "convex/values";
 import { internal } from "./_generated/api";
-import type { Doc } from "./_generated/dataModel";
+import type { Doc, Id } from "./_generated/dataModel";
 import { env, internalMutation, type MutationCtx, mutation, query } from "./_generated/server";
 
 import { raiseAlert } from "./alerts";
@@ -13,8 +13,13 @@ import {
 } from "./lib/errorFingerprint";
 import { requireOperator } from "./lib/guards";
 
-/** New fingerprints accepted per UTC day; past it, only known ones are counted (no flooding). */
+/**
+ * New fingerprints accepted per UTC day from each source; past it, only known ones are counted
+ * (no flooding). Each source has its own allowance, so a flood from phones can't hide server or
+ * website errors, and each Receiver gets a share of the android one.
+ */
 export const NEW_PER_DAY = 50;
+export const NEW_PER_RECEIVER_PER_DAY = 10;
 
 export type ErrorReport = {
   source: ErrorSource;
@@ -23,6 +28,7 @@ export type ErrorReport = {
   stack?: string | null;
   version: string;
   context: string;
+  reporter?: Id<"receivers">;
 };
 
 const dayStart = (t: number) => Math.floor(t / 86_400_000) * 86_400_000;
@@ -53,12 +59,24 @@ export async function recordError(ctx: MutationCtx, e: ErrorReport, now: number)
     if (returning) await alertFor(ctx, existing, "returned", now);
     return "counted" as const;
   }
-  // A bounded read: at most NEW_PER_DAY rows, never a count over the table.
+  // Bounded reads: at most NEW_PER_DAY rows, never a count over the table.
   const today = await ctx.db
     .query("errors")
-    .withIndex("by_firstAt", (q) => q.gte("firstAt", dayStart(now)))
+    .withIndex("by_source_and_firstAt", (q) =>
+      q.eq("source", e.source).gte("firstAt", dayStart(now)),
+    )
     .take(NEW_PER_DAY);
   if (today.length >= NEW_PER_DAY) return "capped" as const;
+  if (e.reporter !== undefined) {
+    const reporter = e.reporter;
+    const mine = await ctx.db
+      .query("errors")
+      .withIndex("by_reporter_and_firstAt", (q) =>
+        q.eq("reporter", reporter).gte("firstAt", dayStart(now)),
+      )
+      .take(NEW_PER_RECEIVER_PER_DAY);
+    if (mine.length >= NEW_PER_RECEIVER_PER_DAY) return "capped" as const;
+  }
   const id = await ctx.db.insert("errors", {
     fingerprint: fp,
     source: e.source,
@@ -68,6 +86,7 @@ export async function recordError(ctx: MutationCtx, e: ErrorReport, now: number)
     firstAt: now,
     lastAt: now,
     resolvedAt: null,
+    reporter: e.reporter,
     ...sample,
   });
   const doc = await ctx.db.get("errors", id);
@@ -145,7 +164,13 @@ export const resolve = mutation({
   },
 });
 
-/** Hourly: failed scheduled functions since the watermark become server errors. */
+/** Scheduled-function rows read per harvest transaction, far under the 32,000 a mutation may scan. */
+const HARVEST_SCAN = 2_000;
+
+/**
+ * Hourly: failed scheduled functions since the watermark become server errors. A batch reads at
+ * most HARVEST_SCAN rows of any state; a full one moves the watermark and runs again at once.
+ */
 export const harvest = internalMutation({
   args: {},
   returns: v.number(),
@@ -155,9 +180,14 @@ export const harvest = internalMutation({
     const since = org.errorWatermark ?? 0;
     let latest = since;
     let n = 0;
+    let scanned = 0;
     for await (const f of ctx.db.system
       .query("_scheduled_functions")
       .withIndex("by_creation_time", (q) => q.gt("_creationTime", since))) {
+      if (++scanned > HARVEST_SCAN) {
+        await ctx.scheduler.runAfter(0, internal.errors.harvest, {});
+        break;
+      }
       latest = Math.max(latest, f._creationTime);
       if (f.state.kind !== "failed") continue;
       await recordError(

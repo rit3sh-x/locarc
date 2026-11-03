@@ -35,6 +35,7 @@ type Env = {
   readonly RECEIVER_JWT_PRIVATE_KEY: string;
   readonly RECEIVER_JWT_PUBLIC_JWK: string;
   readonly SITE_URL: string;
+  readonly USAGE_READ_KEY: string | undefined;
   readonly VAPID_PRIVATE_KEY: string;
   readonly VAPID_PUBLIC_KEY: string;
   readonly VAPID_SUBJECT: string;

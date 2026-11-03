@@ -7,7 +7,7 @@ import { fail } from "./lib/errors";
 import { insertInvite } from "./team";
 
 // Idempotent until the first Operator exists, so a failed sign-up (say, a short password)
-// can simply be retried.
+// can be retried.
 export const prepare = internalMutation({
   args: { orgName: v.string(), email: v.string() },
   returns: v.string(),

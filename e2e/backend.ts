@@ -6,7 +6,7 @@ import { existsSync, mkdirSync, mkdtempSync, openSync, rmSync, writeFileSync } f
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 
-export const BACKEND_VERSION = "precompiled-2026-10-10-72ce13c";
+const BACKEND_VERSION = "precompiled-2026-10-10-72ce13c";
 const ROOT = join(import.meta.dirname, "..");
 
 function ensureBinary(): string {
@@ -27,7 +27,7 @@ function ensureBinary(): string {
   return bin;
 }
 
-export type Backend = {
+type Backend = {
   url: string;
   siteUrl: string;
   /** Env that points Convex CLI calls at this backend instead of .env.local's deployment. */

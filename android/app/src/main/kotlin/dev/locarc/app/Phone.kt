@@ -87,7 +87,10 @@ class PhoneConditions(
 
     fun setupGaps(): List<String> {
         val gaps = mutableListOf<String>()
-        if (!granted(Manifest.permission.ACCESS_BACKGROUND_LOCATION)) gaps += "backgroundLocation"
+        // Approximate location is a gap too: GPS stays off without precise, so the map can't place the Receiver.
+        if (!granted(Manifest.permission.ACCESS_FINE_LOCATION) || !granted(Manifest.permission.ACCESS_BACKGROUND_LOCATION)) {
+            gaps += "backgroundLocation"
+        }
         if (!context.getSystemService(PowerManager::class.java).isIgnoringBatteryOptimizations(context.packageName)) {
             gaps +=
                 "batteryRestrictions"
@@ -105,7 +108,7 @@ class PhoneConditions(
     }
 }
 
-/** Fused location: high accuracy while scanning, balanced otherwise. */
+/** Fused high-accuracy location. Start is a no-op while running or before precise location is granted. */
 class LocationFeed(
     private val context: Context,
 ) {
@@ -114,12 +117,12 @@ class LocationFeed(
 
     @SuppressLint("MissingPermission")
     fun start(onFix: (PositionFix) -> Unit) {
+        if (callback != null) return
         if (ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) !=
             PackageManager.PERMISSION_GRANTED
         ) {
             return
         }
-        stop()
         val cb =
             object : LocationCallback() {
                 override fun onLocationResult(r: LocationResult) {

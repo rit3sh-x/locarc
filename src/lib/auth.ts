@@ -10,5 +10,10 @@ export const authClient = createAuthClient({ plugins: [convexClient()] });
 
 /** Only same-site paths survive the sign-in round trip. */
 export function safeRedirect(target: string | undefined): string {
-  return target?.startsWith("/") && !target.startsWith("//") ? target : "/";
+  // Same-origin paths only. Browsers read "/\evil" and "/<tab>/evil" as "//evil", another
+  // origin, so backslashes and control characters are refused too.
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: the control range is the point
+  return target?.startsWith("/") && !target.startsWith("//") && !/[\\\x00-\x1f]/.test(target)
+    ? target
+    : "/";
 }

@@ -1,4 +1,4 @@
-import { getRouteApi, Link } from "@tanstack/react-router";
+import { getRouteApi } from "@tanstack/react-router";
 import { useConvex, useMutation, useQuery } from "convex/react";
 import { lazy, Suspense, useEffect, useState } from "react";
 import { api } from "@/convex/_generated/api";
@@ -404,9 +404,3 @@ function EmitterHistory({ freqHz, watched }: { freqHz: number; watched: boolean 
     </Section>
   );
 }
-
-export const EmitterLink = ({ freqHz }: { freqHz: number }) => (
-  <Link to="/emitters/$freqHz" params={{ freqHz: String(freqHz) }} className="num hover:underline">
-    {mhz(freqHz)}
-  </Link>
-);

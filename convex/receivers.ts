@@ -180,8 +180,10 @@ export const remove = mutation({
       for (const type of status.book.openAlerts) {
         await resolveAlert(ctx, `rx:${receiverId}`, type as AlertType, now);
       }
+      // Its last heartbeat stops riding every Operator's live status once it's removed.
       await ctx.db.patch("receiverStatus", status._id, {
         book: { ...status.book, deadMan: null, openAlerts: [] },
+        snapshot: null,
       });
     }
     for (const code of await ctx.db
@@ -441,14 +443,16 @@ export const faultCounts = query({
   returns: v.record(v.string(), v.number()),
   handler: async (ctx, { receiverId, since }) => {
     await requireOperator(ctx);
-    const counts: Record<string, number> = {};
+    // Fault codes are the phone's own keys: a prototype-free map can't be poisoned by one named
+    // "constructor" or "toString".
+    const counts = new Map<string, number>();
     for (const e of await ctx.db
       .query("receiverEvents")
       .withIndex("by_receiver_and_at", (q) => q.eq("receiver", receiverId).gte("at", since))
       .take(500)) {
       for (const [code, n] of Object.entries(e.faults ?? {}))
-        counts[code] = (counts[code] ?? 0) + n;
+        counts.set(code, (counts.get(code) ?? 0) + n);
     }
-    return counts;
+    return Object.fromEntries(counts);
   },
 });

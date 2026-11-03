@@ -7,8 +7,8 @@ import { api } from "@/convex/_generated/api";
 import type { Id } from "@/convex/_generated/dataModel";
 
 export type Control = FunctionReturnType<typeof api.control.mine>;
-export type SyncArgs = FunctionArgs<typeof api.sync.sync>;
-export type SyncResult = FunctionReturnType<typeof api.sync.sync>;
+type SyncArgs = FunctionArgs<typeof api.sync.sync>;
+type SyncResult = FunctionReturnType<typeof api.sync.sync>;
 
 export class SimReceiver {
   id: Id<"receivers"> | null = null;

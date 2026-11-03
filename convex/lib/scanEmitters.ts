@@ -212,7 +212,8 @@ export function buildEmitters(o: {
       const place = pos ? { lat: pos.lat, lng: pos.lng } : { lat: null, lng: null };
       if (rec) {
         peakDbm = Math.max(peakDbm, rec.peakDbm);
-        if (r.passes > 0) occupancy = Math.max(occupancy, rec.passesOn / r.passes);
+        // A share of passes, so at most 1 whatever one Reading's header claims.
+        if (r.passes > 0) occupancy = Math.max(occupancy, Math.min(1, rec.passesOn / r.passes));
         clipped ||= rec.clippedFix;
       }
       if (r.unaligned) {

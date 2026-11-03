@@ -1,19 +1,55 @@
-// The usage meter: a monthly projection of Convex Free plan use from what the website already
-// knows (cadence, burst, Receivers, the Sweep plan, Emitters on the latest board, open tabs). No
-// per-call counters are written; the Convex dashboard stays authoritative and the 24 h soak
-// calibrates these constants.
+// The usage meter: this month's use of the Convex Free plan. When the deployment has
+// USAGE_READ_KEY, Convex's real month-to-date figures (convex/usage.ts) plus a projection for the
+// rest of the UTC month; otherwise the projection alone. The projection works from what the
+// website already knows (cadence, burst, Receivers, the Sweep plan, Emitters on the latest board,
+// open tabs), and the 24 h soak calibrates its constants. Storage is always projected: Convex's
+// usage API doesn't report it.
+import { type Infer, v } from "convex/values";
 import { type Cadence, planWidthHz, type Segment, slices } from "./config";
 import { burstLengthMs, periodMs, revertCadence } from "./schedule";
 
 export const FREE_PLAN = {
   calls: 1_000_000,
   ioBytes: 1_000_000_000,
+  egressBytes: 1_000_000_000,
   storageBytes: 500_000_000,
 };
 export const WARN_AT = 0.8;
-const MONTH_MS = 30 * 86_400_000;
+const DAY_MS = 86_400_000;
+const MONTH_MS = 30 * DAY_MS;
 const HOUR_MS = 3_600_000;
 const KB = 1000;
+const GB = 1e9;
+
+/** Convex's month-to-date figures as of `at`; `complete` is false while it's still backfilling. */
+export const actualUsageValidator = v.object({
+  at: v.number(),
+  complete: v.boolean(),
+  calls: v.number(),
+  ioBytes: v.number(),
+  egressBytes: v.number(),
+});
+export type ActualUsage = Infer<typeof actualUsageValidator>;
+
+/** Parses Convex's `get_current_usage` (Deployment API, beta); its GB figures become bytes. */
+export function parseCurrentUsage(body: unknown, at: number): ActualUsage {
+  const reply = body as {
+    metrics?: Record<string, { usage?: { current_month?: unknown } }>;
+    seedStatus?: unknown;
+  } | null;
+  const month = (metric: string) => {
+    const n = reply?.metrics?.[metric]?.usage?.current_month;
+    if (typeof n !== "number") throw new Error(`get_current_usage has no ${metric}`);
+    return n;
+  };
+  return {
+    at,
+    complete: reply?.seedStatus === "complete",
+    calls: month("functionCalls"),
+    ioBytes: month("databaseIoGb") * GB,
+    egressBytes: month("dataEgressGb") * GB,
+  };
+}
 
 /**
  * Per-Scan costs, matched to the Convex spec's budget anchors (5 Receivers, the bug bands, ~200
@@ -64,35 +100,72 @@ export type UsageInput = {
   /** Emitters on the latest board; estimated from the plan's width when there is none. */
   emitters: number | null;
   tabs?: number;
+  /** How far ahead to project; a 30-day month by default. */
+  spanMs?: number;
 };
 
 export type Usage = {
   calls: number;
   ioBytes: number;
   storageBytes: number;
-  pct: { calls: number; io: number; storage: number };
+  /** File downloads (APKs) and outgoing fetches: known only from Convex, so null without it. */
+  egressBytes: number | null;
+  pct: { calls: number; io: number; storage: number; egress: number };
   worst: number;
   warn: boolean;
+  /** Convex's figures behind this month's numbers, or null for the projection alone. */
+  actual: ActualUsage | null;
 };
 
-/** Scans a month split by period, since a burst reverts partway through. */
-function scanPeriods(i: UsageInput): { scans: number; period: number }[] {
+/** Scans in the span, split by period, since a burst reverts partway through. */
+function scanPeriods(i: UsageInput, span: number): { scans: number; period: number }[] {
   if (!i.cadence) return [];
   const burst = burstLengthMs(i.cadence);
-  if (burst === null)
-    return [{ scans: MONTH_MS / periodMs(i.cadence), period: periodMs(i.cadence) }];
-  const left = Math.max(
-    0,
-    Math.min(i.burstEndsAt === null ? burst : i.burstEndsAt - i.now, MONTH_MS),
-  );
+  if (burst === null) return [{ scans: span / periodMs(i.cadence), period: periodMs(i.cadence) }];
+  const left = Math.max(0, Math.min(i.burstEndsAt === null ? burst : i.burstEndsAt - i.now, span));
   const revert = periodMs(revertCadence(i.cadence));
   return [
     { scans: left / periodMs(i.cadence), period: periodMs(i.cadence) },
-    { scans: (MONTH_MS - left) / revert, period: revert },
+    { scans: (span - left) / revert, period: revert },
   ];
 }
 
+function summarize(
+  u: Pick<Usage, "calls" | "ioBytes" | "storageBytes" | "egressBytes">,
+  actual: ActualUsage | null,
+): Usage {
+  const pct = {
+    calls: u.calls / FREE_PLAN.calls,
+    io: u.ioBytes / FREE_PLAN.ioBytes,
+    storage: u.storageBytes / FREE_PLAN.storageBytes,
+    egress: (u.egressBytes ?? 0) / FREE_PLAN.egressBytes,
+  };
+  const worst = Math.max(pct.calls, pct.io, pct.storage, pct.egress);
+  return { ...u, pct, worst, warn: worst >= WARN_AT, actual };
+}
+
+const monthEnd = (t: number) => {
+  const d = new Date(t);
+  return Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1);
+};
+
+/** This UTC month: Convex's figures so far plus the projection for the rest of the month. */
+export function projectUsage(i: UsageInput, actual: ActualUsage | null): Usage {
+  if (!actual || monthEnd(actual.at) !== monthEnd(i.now)) return projectMonth(i);
+  const rest = projectMonth({ ...i, spanMs: monthEnd(actual.at) - actual.at });
+  return summarize(
+    {
+      calls: actual.calls + rest.calls,
+      ioBytes: actual.ioBytes + rest.ioBytes,
+      storageBytes: rest.storageBytes,
+      egressBytes: actual.egressBytes,
+    },
+    actual,
+  );
+}
+
 export function projectMonth(i: UsageInput): Usage {
+  const span = i.spanMs ?? MONTH_MS;
   const tabs = i.tabs ?? 1;
   const r = i.receivers;
   const emitters = i.emitters ?? Math.max(10, (planWidthHz(i) / 1e6) * COST.emittersPerMHz);
@@ -111,7 +184,7 @@ export function projectMonth(i: UsageInput): Usage {
   let ioBytes = 0;
   let storageBytes = COST.baseStorageBytes;
   let scanned = 0;
-  for (const { scans, period } of scanPeriods(i)) {
+  for (const { scans, period } of scanPeriods(i, span)) {
     scanned += scans;
     calls +=
       scans *
@@ -122,21 +195,15 @@ export function projectMonth(i: UsageInput): Usage {
         2 * boardBytes +
         fixBytesPerScan(period) +
         tabs * (r * COST.ioPerTabSync + COST.ioPerTabScan + boardBytes));
-    // Steady state of what retention keeps, in proportion to the month at this period.
-    const perDay = scans / 30;
+    // Steady state of what retention keeps, in proportion to the span at this period.
+    const perDay = scans / (span / DAY_MS);
     storageBytes +=
       perDay * COST.readingDays * r * readingBytes +
       perDay * COST.boardDays * boardBytes +
       perDay * COST.fixDays * (fixBytesPerScan(period) + COST.scanBytes);
   }
-  const idleSyncs = scanned === 0 ? (MONTH_MS / COST.idleSyncMs) * r : 0;
+  const idleSyncs = scanned === 0 ? (span / COST.idleSyncMs) * r : 0;
   calls += idleSyncs * (1 + tabs);
   ioBytes += idleSyncs * tabs * COST.ioPerTabSync;
-  const pct = {
-    calls: calls / FREE_PLAN.calls,
-    io: ioBytes / FREE_PLAN.ioBytes,
-    storage: storageBytes / FREE_PLAN.storageBytes,
-  };
-  const worst = Math.max(pct.calls, pct.io, pct.storage);
-  return { calls, ioBytes, storageBytes, pct, worst, warn: worst >= WARN_AT };
+  return summarize({ calls, ioBytes, storageBytes, egressBytes: null }, null);
 }

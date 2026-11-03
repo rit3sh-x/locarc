@@ -2,21 +2,21 @@
 
 LocArc uses phones as SDR receivers to measure signal power, Convex to localize transmitters, and a website for operators to manage the system. See [CONTEXT.md](CONTEXT.md) for definitions of the terms used throughout the project.
 
-## Project Structure
+## Project structure
 
 - `convex/` : Backend schema, functions, scheduled jobs, and shared modules.
 - `convex/lib/wire/` : Golden files defining the wire protocol. Both TypeScript and Kotlin tests use these files to keep the phone and backend implementations in sync.
 - `src/` : Operator website, built with React, TanStack Router, Tailwind CSS, Base UI, and MapLibre.
-- `worker/` : Cloudflare Worker that proxies `/api/auth/*` requests to Convex. Other requests are served as static assets, configured through `wrangler.jsonc` and `public/_headers`.
+- `worker/` : Cloudflare Worker that proxies `/api/auth/*` requests to Convex. Cloudflare serves every other request as a static asset, configured through `wrangler.jsonc` and `public/_headers`.
 - `scripts/` : Development setup, Receiver simulator, and release publishing tools.
 - `e2e/` : Playwright end-to-end tests that run against a temporary Convex backend.
 - `android/` : Android Receiver application:
     - `core/` : Pure Kotlin implementation of DSP, codecs, the upload outbox, synchronization, and the Receiver engine. Tested on the JVM.
     - `app/` : Android application shell.
 
-## Getting Started
+## Getting started
 
-**Requirements:** Bun 1.4.3 or newer.
+Requires Bun 1.4.3 or newer.
 
 ```sh
 bun install
@@ -25,9 +25,9 @@ bun run setup             # creates a dev deployment, its secrets, the Organizat
 bun run dev               # Convex + the website on http://localhost:5173
 ```
 
-Before running setup, configure `.env.local` with your Organization details and the initial Operator credentials. It is the project's only env file: Convex adds the deployment's URLs to it, and setup adds the dev deployment's secrets.
+Before running setup, configure `.env.local` with your Organization details and the initial Operator credentials. It is the project's only env file. Convex adds the deployment's URLs to it, and setup adds the dev deployment's secrets.
 
-`bun run setup` creates a development deployment, configures its secrets, creates the Organization and initial Operator, and enables the Git pre-push hook. The secrets are saved in `.env.local`, and setup keeps the deployment in step with them: to change one, edit it there and run setup again. On a deployment that is already set up, setup syncs the secrets and functions, then stops with `ALREADY_SET_UP`.
+`bun run setup` creates a development deployment, configures its secrets, creates the Organization and initial Operator, and enables the Git pre-push hook. Setup saves the secrets in `.env.local` and keeps the deployment in step with them. To change one, edit it there and run setup again. On a deployment that is already set up, setup syncs the secrets and functions, then stops with `ALREADY_SET_UP`.
 
 The development server starts Convex and the website at `http://localhost:5173`.
 
@@ -37,7 +37,7 @@ To reset the initial Operator's password to the value configured in `.env.local`
 bun run setup -- --reset-password
 ```
 
-## Checks and Tests
+## Checks and tests
 
 Run the full verification suite:
 
@@ -71,11 +71,11 @@ bun run sim
 
 The default scenario, `scripts/sim/scenarios/demo.json`, places four Receivers and several emitters in Bengaluru. It includes a 20 MHz Wi-Fi network and a bursty emitter.
 
-The simulator follows the same timing model as real phones: each Receiver listens throughout a Scan's window and uploads its measurements just before the next window begins.
+The simulator follows the same timing as real phones. Each Receiver listens throughout a Scan's window and uploads its measurements just before the next window begins.
 
-## Production Soak Test
+## Production soak test
 
-Before the first production deployment, run a 24-hour soak test to validate system behavior and resource usage.
+Before the first production deployment, run a 24-hour soak test to check the deployment stays healthy and within its usage budget.
 
 1. Configure the simulator to target the deployment under test using `--url`.
 2. Pair the scenario's Receivers with that deployment.
@@ -88,15 +88,15 @@ Before the first production deployment, run a 24-hour soak test to validate syst
 
 5. Compare the reported pass criteria with the Convex dashboard and investigate any failures or unexpected usage.
 
-## CI and Releases
+## CI and releases
 
-### Website and Backend
+### Website and backend
 
 `.github/workflows/web.yml` runs when relevant website, backend, script, or test files change. It runs verification and end-to-end tests. On `main`, it also deploys Convex and the website.
 
 ### Android Receiver
 
-`.github/workflows/android.yml` runs when files under `android/` or `convex/lib/wire/` change, on pull requests and on `main`. Nothing Android builds locally.
+`.github/workflows/android.yml` runs when files under `android/` or `convex/lib/wire/` change, on pull requests and on `main`.
 
 On every run it:
 
@@ -108,7 +108,7 @@ On `main` it also:
 3. Builds a signed arm64 release APK.
 4. Publishes it as a release candidate using `bun run publish:release`.
 
-The build steps live in `bun run build:android` (`scripts/build-android.ts`); the workflow only installs the toolchain and calls it, so a local build is the same as CI's:
+The build steps live in `bun run build:android` (`scripts/build-android.ts`). The workflow only installs the toolchain and calls it, so a local build matches CI's.
 
 - `bun run build:android` runs ktlint, the JVM tests and a debug APK (`android/app/build/outputs/apk/debug/`). It needs JDK 17 and the Android SDK (`ANDROID_HOME`).
 - `bun run build:android release` builds the signed release APK from `LOCARC_KEYSTORE_FILE` (or `LOCARC_KEYSTORE_BASE64`), `LOCARC_KEYSTORE_PASSWORD`, `LOCARC_KEY_ALIAS` and `LOCARC_KEY_PASSWORD`, with `VERSION_CODE`, `VERSION_NAME` and `CONVEX_URL` when set.
@@ -116,7 +116,7 @@ The build steps live in `bun run build:android` (`scripts/build-android.ts`); th
 
 After completing the hardware checklist, promote the candidate through **Settings → Releases**.
 
-### Wire Protocol Fixtures
+### Wire protocol fixtures
 
 When deliberately changing the wire protocol, regenerate the sample sync response with:
 
@@ -126,7 +126,7 @@ WRITE_WIRE=1 bun test convex/tests/sync.wire.test.ts
 
 Review the generated changes before committing them.
 
-## Production Configuration
+## Production configuration
 
 Configure the following settings in the GitHub Actions `production` environment.
 
@@ -148,4 +148,12 @@ For a new production deployment, run `bunx convex login`, then run setup once wi
 bun run setup -- --prod
 ```
 
-Ensure the production environment and required credentials are configured before deploying.
+### Real usage on the meter
+
+The website's usage meter shows production's real month-to-date figures once the deployment has `USAGE_READ_KEY`, a production deploy key with only the Usage permissions (`deployment:usage:view`, `deployment:usageLimits:view`). Every 30 minutes the deployment reads its usage from Convex and projects the rest of the month on top. Storage stays an estimate, and without the key the whole meter is one.
+
+```sh
+bunx convex env set --prod USAGE_READ_KEY '<key>'
+```
+
+The GitHub `production` environment keeps a copy as the `USAGE_READ_KEY` secret. CI doesn't read it.

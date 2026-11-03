@@ -106,6 +106,8 @@ class BootReceiver : BroadcastReceiver() {
         context: Context,
         intent: Intent,
     ) {
+        // Exported for the system's broadcasts; anything else sent to it is ignored.
+        if (intent.action !in setOf(Intent.ACTION_BOOT_COMPLETED, Intent.ACTION_MY_PACKAGE_REPLACED)) return
         runCatching { ScanService.start(context) }
     }
 }
@@ -157,7 +159,10 @@ class Updater(
 
     private fun install(apk: ByteArray) {
         val installer = context.packageManager.packageInstaller
-        val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL)
+        val params =
+            PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL).apply {
+                setAppPackageName(context.packageName)
+            }
         val id = installer.createSession(params)
         installer.openSession(id).use { session ->
             session.openWrite("locarc.apk", 0, apk.size.toLong()).use { it.write(apk) }

@@ -9,7 +9,8 @@ export function receiverMarkers(fleet: FleetRow[]): MapReceiver[] {
   for (const { receiver, status, state } of fleet) {
     const pos = receiver.config.position;
     const at = pos.mode === "pinned" ? { lat: pos.lat, lng: pos.lng } : status?.position;
-    if (at)
+    // MapLibre throws on a point off the globe, so one stored before sync checked them is skipped.
+    if (at && Math.abs(at.lat) <= 90 && Math.abs(at.lng) <= 180)
       out.push({
         id: receiver._id,
         name: receiver.name,

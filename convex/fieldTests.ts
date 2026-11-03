@@ -27,7 +27,9 @@ export const create = mutation({
     const operator = await requireOperator(ctx);
     const label = args.label.trim();
     if (!label) fail("VALUE_OUT_OF_RANGE", "Name the test.");
-    if (Math.abs(args.truth.lat) > 90 || Math.abs(args.truth.lng) > 180)
+    if (!(args.freqHz >= 1e6 && args.freqHz <= 6000e6))
+      fail("VALUE_OUT_OF_RANGE", "The frequency must be within 1–6000 MHz.");
+    if (!(Math.abs(args.truth.lat) <= 90 && Math.abs(args.truth.lng) <= 180))
       fail("VALUE_OUT_OF_RANGE", "That isn't a valid position.");
     const { version } = await currentConfig(ctx);
     return await ctx.db.insert("fieldTests", {
@@ -63,7 +65,7 @@ export const applyN = mutation({
     const operator = await requireOperator(ctx);
     const test = await ctx.db.get("fieldTests", testId);
     const n = test?.result?.n;
-    if (n === undefined || n === null)
+    if (n === undefined || n === null || !Number.isFinite(n))
       fail("VALUE_OUT_OF_RANGE", "That test has no best-fit n yet.");
     const { version } = await currentConfig(ctx);
     const rounded = Math.min(6, Math.max(1.5, Math.round(n * 10) / 10));

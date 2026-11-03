@@ -227,13 +227,14 @@ export function validateSegments(segments: Segment[]): ConfigProblem | null {
 export function validateOrgConfig(c: OrgConfig): ConfigProblem | null {
   const plan = validateSegments(c.segments);
   if (plan) return plan;
-  if (c.environment.n < 1.5 || c.environment.n > 6) {
+  // Checked as "within" so NaN, which fails every comparison, is refused too.
+  if (!(c.environment.n >= 1.5 && c.environment.n <= 6)) {
     return {
       code: "VALUE_OUT_OF_RANGE",
       message: "The path-loss exponent must be within 1.5–6.",
     };
   }
-  if (c.referenceHz !== null && (c.referenceHz < MIN_BAND_HZ || c.referenceHz > MAX_BAND_HZ)) {
+  if (c.referenceHz !== null && !(c.referenceHz >= MIN_BAND_HZ && c.referenceHz <= MAX_BAND_HZ)) {
     return {
       code: "VALUE_OUT_OF_RANGE",
       message: "The reference must be within 1–6000 MHz.",
@@ -347,19 +348,20 @@ export function validateReceiverConfig(c: ReceiverConfig): ConfigProblem | null 
       code: "VALUE_OUT_OF_RANGE",
       message: "VGA gain is 0–62 dB in 2 dB steps.",
     };
-  if (Math.abs(c.offsetDb) > 30)
+  // Checked as "within" so NaN (from a bad calibration measurement) is refused too.
+  if (!(Math.abs(c.offsetDb) <= 30))
     return {
       code: "VALUE_OUT_OF_RANGE",
       message: "The calibration offset is within ±30 dB.",
     };
-  if (Math.abs(c.ppm) > 50)
+  if (!(Math.abs(c.ppm) <= 50))
     return {
       code: "VALUE_OUT_OF_RANGE",
       message: "Frequency correction is within ±50 ppm.",
     };
   if (
     c.position.mode === "pinned" &&
-    (Math.abs(c.position.lat) > 90 || Math.abs(c.position.lng) > 180)
+    !(Math.abs(c.position.lat) <= 90 && Math.abs(c.position.lng) <= 180)
   ) {
     return {
       code: "VALUE_OUT_OF_RANGE",

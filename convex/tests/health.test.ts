@@ -4,7 +4,7 @@ import { api } from "../_generated/api";
 import type { Id } from "../_generated/dataModel";
 import { raiseAlert } from "../alerts";
 import type { Heartbeat } from "../lib/heartbeat";
-import { makeTest, RECEIVER_ISSUER, setUp, type T, testReading } from "./harness.setup";
+import { asReceiver, makeTest, setUp, type T, testReading } from "./harness.setup";
 
 const START = Date.parse("2026-10-18T12:00:30Z");
 const here = { lat: 12.97, lng: 77.59, accuracyM: 5, at: START };
@@ -26,7 +26,7 @@ async function advance(t: T, ms: number) {
   }
 }
 
-const rx = (t: T, id: Id<"receivers">) => t.withIdentity({ issuer: RECEIVER_ISSUER, subject: id });
+const rx = asReceiver;
 
 async function fleet(t: T, names: string[]) {
   const op = await setUp(t);

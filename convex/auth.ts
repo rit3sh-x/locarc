@@ -19,14 +19,16 @@ export const authComponent = createClient<DataModel>(components.betterAuth, {
       // same transaction as the user insert makes each invite good for exactly one account.
       onCreate: async (ctx, user) => {
         const now = Date.now();
-        const invites = await ctx.db
-          .query("invites")
-          .withIndex("by_email", (q) => q.eq("email", user.email))
-          .order("desc")
-          .take(20);
-        const invite = invites.find((i) => i.usedAt === null && i.expiresAt > now);
-        if (!invite) fail("INVITE_INVALID");
-        await ctx.db.patch("invites", invite._id, { usedAt: now });
+        const live = (
+          await ctx.db
+            .query("invites")
+            .withIndex("by_email", (q) => q.eq("email", user.email))
+            .take(20)
+        ).filter((i) => i.usedAt === null && i.expiresAt > now);
+        if (live.length === 0) fail("INVITE_INVALID");
+        // Every live link to this address is spent, the presented one among them (the hook
+        // checked it), so none can sign them up again after a removal.
+        for (const i of live) await ctx.db.patch("invites", i._id, { usedAt: now });
         await ctx.db.insert("operators", { userId: user._id, name: user.name, email: user.email });
       },
     },
@@ -48,11 +50,25 @@ export const createAuth = (
       enabled: true,
       requireEmailVerification: false,
       resetPasswordTokenExpiresIn: 3600,
+      // A reset is how a taken-over account is recovered, so it signs out every session.
+      revokeSessionsOnPasswordReset: true,
       // Nothing is emailed: the token goes back to whoever asked for the link.
       sendResetPassword: async ({ token }) => opts.onResetToken?.(token),
     },
     hooks: {
       before: createAuthMiddleware(async (c) => {
+        if (c.path === "/sign-in/email" && "runMutation" in ctx) {
+          const wait = await ctx.runMutation(internal.team.startSignIn, {
+            email: String(c.body?.email ?? ""),
+            now: Date.now(),
+          });
+          if (wait > 0) {
+            throw new APIError("TOO_MANY_REQUESTS", {
+              message: `Too many sign-in attempts for this account. Try again in ${Math.ceil(wait / 60_000)} min.`,
+            });
+          }
+          return;
+        }
         if (c.path !== "/sign-up/email") return;
         const token = c.headers?.get("x-invite-token") ?? "";
         const email = String(c.body?.email ?? "")
@@ -71,6 +87,12 @@ export const createAuth = (
             message: "This invite link is invalid or has expired.",
           });
         }
+      }),
+      after: createAuthMiddleware(async (c) => {
+        if (c.path !== "/sign-in/email" || !c.context.newSession || !("runMutation" in ctx)) return;
+        await ctx.runMutation(internal.team.signInSucceeded, {
+          email: String(c.body?.email ?? ""),
+        });
       }),
     },
     plugins: [convex({ authConfig })],

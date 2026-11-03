@@ -9,13 +9,7 @@ import { Button } from "./ui/button";
 import { toast } from "./ui/toast";
 
 /** Where an alert's subject lives: a Receiver, an Emitter or Diagnostics. */
-export function AlertLink({
-  alert,
-  children,
-}: {
-  alert: Doc<"alerts">;
-  children: React.ReactNode;
-}) {
+function AlertLink({ alert, children }: { alert: Doc<"alerts">; children: React.ReactNode }) {
   const [kind, id = ""] = alert.subjectKey.split(":");
   if (kind === "rx")
     return (

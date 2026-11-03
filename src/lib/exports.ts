@@ -15,10 +15,13 @@ export function scanJson(o: {
   return {
     run: { number: o.run.number, cadence: o.run.cadence, plan: o.run.plan },
     scan: { ...o.scan, number: o.scan.k + 1, startsAtIso: new Date(o.scan.startsAt).toISOString() },
-    readings: o.readings.map(({ payload, _id, _creationTime, scan, run, ...header }) => ({
-      ...header,
-      ...decodeReading(payload),
-    })),
+    readings: o.readings.map(({ payload, _id, _creationTime, scan, run, ...header }) => {
+      try {
+        return { ...header, ...decodeReading(payload) };
+      } catch {
+        return { ...header, unreadable: true };
+      }
+    }),
     board: o.board,
     fixes: o.fixes.map(({ _id, _creationTime, scan, run, ...f }) => f),
   };

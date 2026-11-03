@@ -48,7 +48,7 @@ class ControlFeed(
                 while (isActive) {
                     client.subscribe<JsonElement>("control:mine").collect { result ->
                         result
-                            .onSuccess { engine.onControl(controlFromJson(it)) }
+                            .onSuccess { applyControl(engine, it) }
                             .onFailure { e ->
                                 // The unauthenticated-socket trap: the client still thinks it's signed
                                 // in after a failed refresh. Report it and force a fresh token.
@@ -63,6 +63,21 @@ class ControlFeed(
                     delay(5_000)
                 }
             }
+    }
+
+    /** A document this build can't read is reported, not allowed to end the feed. */
+    private fun applyControl(
+        engine: Engine,
+        doc: JsonElement,
+    ) {
+        val control =
+            try {
+                controlFromJson(doc)
+            } catch (e: Exception) {
+                engine.reportError(ErrorReport("ControlUnreadable", e.message ?: e.javaClass.name, null, "control"))
+                return
+            }
+        engine.onControl(control)
     }
 
     fun stop() {

@@ -5,7 +5,12 @@ import { env, internalMutation, type MutationCtx } from "./_generated/server";
 import { HOUR, hourOf, RETENTION, thinFixes } from "./lib/retention";
 
 /** Rows deleted per transaction; a rule with more left reschedules itself at once. */
-const BATCH = 200;
+const DEFAULT_BATCH = 200;
+/**
+ * Tables whose rows can be large (Readings, boards, events) get batches of 8: a document is at
+ * most 1 MiB, so a batch stays under the 16 MiB a transaction may read whatever was stored.
+ */
+const SMALL_BATCH: Partial<Record<Rule, number>> = { readings: 8, boards: 8, events: 8 };
 /** Fixes read per thinning transaction (one hour of them, or part of a busy hour). */
 const THIN_BATCH = 1000;
 
@@ -31,6 +36,7 @@ async function remove(ctx: MutationCtx, table: TableNames, ids: string[]) {
 
 /** One batch of one rule; returns whether that rule has more to do. */
 async function runRule(ctx: MutationCtx, rule: Rule, now: number): Promise<boolean> {
+  const BATCH = SMALL_BATCH[rule] ?? DEFAULT_BATCH;
   const before = (ms: number) => now - ms;
   switch (rule) {
     case "readings": {
@@ -211,20 +217,27 @@ async function runRule(ctx: MutationCtx, rule: Rule, now: number): Promise<boole
 }
 
 /**
- * The daily purge: one rule per transaction, rescheduling itself with runAfter(0) while a rule
- * has more or rules remain. Crons don't run it in test deployments; tests call it directly.
+ * The daily purge. Without a rule it starts every rule's chain at once; each chain deletes one
+ * batch per transaction and reschedules itself with runAfter(0) while its rule has more. The
+ * chains are separate so one failing rule can't hold back the others. Crons don't run it in
+ * test deployments; tests call it directly.
  */
 export const purge = internalMutation({
   args: { rule: v.optional(v.number()), fromCron: v.optional(v.boolean()) },
   returns: v.null(),
-  handler: async (ctx, { rule = 0, fromCron = false }) => {
+  handler: async (ctx, { rule, fromCron = false }) => {
     if (fromCron && env.IS_TEST === "1") return null;
+    if (rule === undefined) {
+      for (let i = 0; i < RULES.length; i++) {
+        await ctx.scheduler.runAfter(0, internal.maintenance.purge, { rule: i });
+      }
+      return null;
+    }
     const name = RULES[rule];
     if (!name) return null;
-    const more = await runRule(ctx, name, Date.now());
-    const next = more ? rule : rule + 1;
-    if (next < RULES.length)
-      await ctx.scheduler.runAfter(0, internal.maintenance.purge, { rule: next });
+    if (await runRule(ctx, name, Date.now())) {
+      await ctx.scheduler.runAfter(0, internal.maintenance.purge, { rule });
+    }
     return null;
   },
 });

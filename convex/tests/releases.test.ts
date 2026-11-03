@@ -1,8 +1,8 @@
 import { expect, test } from "bun:test";
 import { api, internal } from "../_generated/api";
 import type { Id } from "../_generated/dataModel";
-import { CHECKLIST } from "../releases";
-import { asReceiver, expectCode, makeTest, setUp, type T } from "./harness.setup";
+import { APK_PATH, CHECKLIST } from "../releases";
+import { asReceiver, expectCode, makeTest, RECEIVER_ISSUER, setUp, type T } from "./harness.setup";
 
 const hex = async (bytes: Uint8Array) =>
   Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes as BufferSource)), (b) =>
@@ -87,4 +87,37 @@ test("promote needs the checklist, tells every Receiver, and keeps two releases"
     (await asReceiver(t, late.receiverId as Id<"receivers">).query(api.control.mine, {}))?.release
       ?.versionCode,
   ).toBe(103);
+});
+
+test("the APK route serves the promoted APK only to an active Receiver on its current pairing", async () => {
+  const t = makeTest();
+  const op = await setUp(t);
+  const { receiverId, code } = await op.mutation(api.receivers.createPending, { name: "A" });
+  await t.action(api.receiverAuth.pair, { code });
+  const phone = asReceiver(t, receiverId);
+  expect((await phone.fetch(APK_PATH)).status).toBe(404);
+
+  const release = await upload(t, 101, "the real apk bytes");
+  const r = await t.mutation(internal.releases.recordCandidate, release);
+  if (!r.ok) throw new Error(r.reason);
+  await op.mutation(api.releases.promote, { releaseId: r.id, checklist: [...CHECKLIST] });
+
+  expect(await phone.query(api.releases.downloadUrl, { authenticated: true })).toMatchObject({
+    url: `${process.env.CONVEX_SITE_URL}${APK_PATH}`,
+    sha256: release.sha256,
+  });
+  const ok = await phone.fetch(APK_PATH);
+  expect(ok.status).toBe(200);
+  expect(await ok.text()).toBe("the real apk bytes");
+  expect((await t.fetch(APK_PATH)).status).toBe(401);
+
+  // A token from before a re-pair, then the removed Receiver's own: both refused.
+  const old = await t.run(async (ctx) => (await ctx.db.get("receivers", receiverId))?.pairedAt);
+  const stale = t.withIdentity({ issuer: RECEIVER_ISSUER, subject: receiverId, pairedAt: old });
+  const again = await op.mutation(api.receivers.repair, { receiverId });
+  await t.action(api.receiverAuth.pair, { code: again.code });
+  expect((await stale.fetch(APK_PATH)).status).toBe(401);
+  expect((await phone.fetch(APK_PATH)).status).toBe(200);
+  await op.mutation(api.receivers.remove, { receiverId });
+  expect((await phone.fetch(APK_PATH)).status).toBe(403);
 });
