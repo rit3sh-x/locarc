@@ -24,7 +24,7 @@ test("receiver config: inline edit → Review & push → Pending → Applied; a 
       await confirm.getByRole("button", { name: "Push to 1 Receiver" }).click();
     };
 
-    // New Receivers start at LNA 32, VGA 30, amp off.
+    // New Receivers start at LNA 32, VGA 20, amp off.
     await expect(page.getByRole("button", { name: "LNA for Rooftop A: 32" })).toBeVisible();
     await expect(page.getByRole("button", { name: "RF amp for Rooftop A: off" })).toBeVisible();
     await pushLna("Rooftop A", 32, 24);

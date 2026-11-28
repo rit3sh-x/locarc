@@ -133,6 +133,7 @@ export default function MapCanvas(props: MapCanvasProps) {
   handlers.current = props;
   const [ready, setReady] = useState(false);
   const fitted = useRef(false);
+  const sent = useRef(new Map<string, string>());
 
   useEffect(() => {
     if (!container.current) return;
@@ -241,9 +242,12 @@ export default function MapCanvas(props: MapCanvasProps) {
   useEffect(() => {
     const m = map.current;
     if (!ready || !m) return;
-    const data = collections(props);
-    for (const [id, fc] of Object.entries(data))
+    for (const [id, fc] of Object.entries(collections(props))) {
+      const json = JSON.stringify(fc);
+      if (sent.current.get(id) === json) continue;
+      sent.current.set(id, json);
       (m.getSource(id) as GeoJSONSource | undefined)?.setData(fc);
+    }
     const points = [
       ...props.receivers,
       ...props.fixes,

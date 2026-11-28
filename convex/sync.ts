@@ -12,7 +12,12 @@ import { distanceM } from "./lib/geo";
 import { requireReceiver } from "./lib/guards";
 import { type Book, THRESHOLDS } from "./lib/health";
 import { heartbeatValidator, type PositionFix, positionFixValidator } from "./lib/heartbeat";
-import { decodeReading, MAX_EMITTERS, type ReadingPayload } from "./lib/readingCodec";
+import {
+  decodeReading,
+  type EmitterRecord,
+  MAX_EMITTERS,
+  type ReadingPayload,
+} from "./lib/readingCodec";
 import { boundaryAt, closeDeadline, scanIndexAt } from "./lib/schedule";
 import { ensureScan, inRun, isSlot } from "./runs";
 import { closeScan } from "./scans";
@@ -270,8 +275,14 @@ export const sync = mutation({
       outcomes.push({ runId: r.runId, k: r.k, outcome });
       // Only new on-time Readings feed health; resends and late ones were counted already.
       if (!run || !payload) continue;
-      // Health tracks clipping per Reading: "gain too high at <the clipped frequency>".
-      const clippedEmitter = payload.emitters.find((e) => e.clippedFix);
+      // Health tracks clipping per Reading: "gain too high at <the loudest clipped Emitter>",
+      // the likeliest cause, not merely the lowest frequency in a clipped slice.
+      const clippedEmitter = payload.emitters
+        .filter((e) => e.clippedFix)
+        .reduce<EmitterRecord | undefined>(
+          (a, e) => (a && a.peakDbm >= e.peakDbm ? a : e),
+          undefined,
+        );
       const clippedSlice = payload.slices.findIndex((s) => s.clippedFix);
       const slice = clippedSlice >= 0 ? slices(run.plan)[clippedSlice] : undefined;
       const clippedHz = clippedEmitter

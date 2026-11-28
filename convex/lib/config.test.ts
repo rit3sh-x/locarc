@@ -40,12 +40,12 @@ describe("validation", () => {
   ])("%s", (_, c, code) => expect<string | null>(validateOrgConfig(c)?.code ?? null).toBe(code));
 });
 
-test("defaults: bug bands every 15 min; LNA 32, VGA 30, amp off", () => {
+test("defaults: bug bands every 15 min; LNA 32, VGA 20, amp off", () => {
   expect(describeOrgConfig(D).sweepPlan).toBe("Bug bands · 8 segments · 1,090 MHz");
   expect(describeOrgConfig(D).cadence).toBe("every 15 min");
   expect(receiverConfigDefaults("Gate 2")).toMatchObject({
     lnaDb: 32,
-    vgaDb: 30,
+    vgaDb: 20,
     amp: false,
   });
 });

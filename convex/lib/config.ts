@@ -108,7 +108,7 @@ export const receiverConfigDefaults = (name: string): ReceiverConfig => ({
   name,
   notes: "",
   lnaDb: 32,
-  vgaDb: 30,
+  vgaDb: 20,
   amp: false,
   offsetDb: 0,
   offsetSource: "default",

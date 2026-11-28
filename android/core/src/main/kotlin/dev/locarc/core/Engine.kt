@@ -249,14 +249,8 @@ class Engine(
         scope.launch {
             conditions = c
             val before = selfPause
-            selfPause =
-                when {
-                    thermalAtLeast(c.thermal, "severe") -> "thermal"
-                    c.battery < 0.2 && !c.charging -> "battery"
-                    // Resumes at 30%, not 20%, so a phone on the edge doesn't flap.
-                    before == "battery" && c.battery < 0.3 && !c.charging -> "battery"
-                    else -> null
-                }
+            // Low battery never pauses: a Receiver scans until the phone dies. Only heat does.
+            selfPause = if (thermalAtLeast(c.thermal, "severe")) "thermal" else null
             if (selfPause != before) {
                 reconcile()
                 requestSync()
@@ -359,7 +353,7 @@ class Engine(
         end: Long,
     ): ReadingUpload? {
         val cfg = accepted?.second
-        val tuning = Tuning(cfg?.lnaDb ?: 32, cfg?.vgaDb ?: 30, cfg?.amp ?: false, cfg?.ppm ?: 0.0, cfg?.offsetDb ?: 0.0)
+        val tuning = Tuning(cfg?.lnaDb ?: 32, cfg?.vgaDb ?: 20, cfg?.amp ?: false, cfg?.ppm ?: 0.0, cfg?.offsetDb ?: 0.0)
         if (!prepare(run.plan, tuning)) {
             waitUntil(end)
             return null
@@ -634,7 +628,7 @@ class Engine(
         }
         val cfg = accepted?.second
         // Offset and ppm correction off: the measurement is raw.
-        val tuning = Tuning(cfg?.lnaDb ?: 32, cfg?.vgaDb ?: 30, cfg?.amp ?: false, 0.0, 0.0)
+        val tuning = Tuning(cfg?.lnaDb ?: 32, cfg?.vgaDb ?: 20, cfg?.amp ?: false, 0.0, 0.0)
         val meter = CarrierMeter(c.referenceHz)
         try {
             if (device == null && !open()) throw HackRfException(Fault.OPEN_FAILED, "no HackRF")
@@ -828,7 +822,6 @@ class Engine(
                 hackrfState == "needs_permission" -> "Needs attention" to "allow USB access"
                 doc?.run == null -> "Idle" to null
                 doc.paused -> "Paused" to "paused by an Operator"
-                selfPause == "battery" -> "Paused" to "battery low"
                 selfPause == "thermal" -> "Paused" to "phone too hot"
                 hackrfState == "detached" -> "Waiting" to "HackRF not connected"
                 else -> "Scanning" to (if (shortWindow()) "short window" else null)

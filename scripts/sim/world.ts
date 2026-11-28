@@ -36,7 +36,7 @@ export type Scenario = {
 
 const NOISE_DBM = -100;
 const DETECT_SNR_DB = 10;
-/** Above this, at the default 32 + 30 dB of gain, the ADC clips; more gain clips sooner. */
+/** Above this, at 32 + 30 dB of gain, the ADC clips; more gain clips sooner. */
 const clipDbm = (lnaDb: number, vgaDb: number, amp: boolean) =>
   -50 - (lnaDb + vgaDb - 62) - (amp ? 11 : 0);
 
@@ -52,7 +52,7 @@ export function worldMeasure(
     const b = behaviour[index] ?? {};
     const rand = mulberry32(seedOf(scenario.seed, index, run.number, k));
     const where = positions[index] ?? { lat: 0, lng: 0 };
-    const gains = sim.control?.config.values ?? { lnaDb: 32, vgaDb: 30, amp: false };
+    const gains = sim.control?.config.values ?? { lnaDb: 32, vgaDb: 20, amp: false };
     const listened = Math.min(windowMs, b.partialWindowMs ?? windowMs);
     const pass = passMs(plan);
     const passes = Math.max(1, Math.floor(listened / pass));

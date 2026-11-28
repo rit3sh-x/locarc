@@ -245,7 +245,7 @@ export class FleetRunner {
             k,
             appVersion: this.heartbeat(i).appVersion,
             lnaDb: gains?.lnaDb ?? 32,
-            vgaDb: gains?.vgaDb ?? 30,
+            vgaDb: gains?.vgaDb ?? 20,
             amp: gains?.amp ?? false,
             ppm: gains?.ppm ?? 0,
             windowMs: m.windowMs,

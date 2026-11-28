@@ -2,7 +2,9 @@ package dev.locarc.app
 
 import android.Manifest
 import android.content.ComponentName
+import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.hardware.usb.UsbManager
 import android.net.Uri
 import android.os.Build
@@ -119,6 +121,13 @@ private fun App() {
         PairingScreen()
         return
     }
+    val askLocation = rememberLocationAsk { context.graph.conditions.push() }
+    LaunchedEffect(Unit) {
+        if (!locationAsked) {
+            locationAsked = true
+            askLocation()
+        }
+    }
     val state by e.state.collectAsState()
     if (!setupDone &&
         context.graph.conditions
@@ -153,6 +162,30 @@ private fun App() {
         }
     }
 }
+
+/** Location is asked for by itself once per app start, as soon as the phone is paired. */
+private var locationAsked = false
+
+/** Precise location, then "Allow all the time": a dialog on Android 10, the app's location page after. */
+@Composable
+private fun rememberLocationAsk(onResult: () -> Unit): () -> Unit {
+    val context = LocalContext.current
+    val background = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { onResult() }
+    val foreground =
+        rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+            onResult()
+            if (it[Manifest.permission.ACCESS_FINE_LOCATION] == true) background.launch(Manifest.permission.ACCESS_BACKGROUND_LOCATION)
+        }
+    return {
+        if (!context.granted(Manifest.permission.ACCESS_FINE_LOCATION)) {
+            foreground.launch(arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION))
+        } else if (!context.granted(Manifest.permission.ACCESS_BACKGROUND_LOCATION)) {
+            background.launch(Manifest.permission.ACCESS_BACKGROUND_LOCATION)
+        }
+    }
+}
+
+private fun Context.granted(p: String) = checkSelfPermission(p) == PackageManager.PERMISSION_GRANTED
 
 // Pairing
 
@@ -292,11 +325,7 @@ private fun SetupGaps(onlyMissing: Boolean = false) {
             gaps =
                 context.graph.conditions.setupGaps()
         }
-    val permissions =
-        rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
-            gaps =
-                context.graph.conditions.setupGaps()
-        }
+    val askLocation = rememberLocationAsk { gaps = context.graph.conditions.setupGaps() }
     LaunchedEffect(Unit) {
         while (true) {
             delay(2_000)
@@ -307,12 +336,8 @@ private fun SetupGaps(onlyMissing: Boolean = false) {
     SetupChecklist(gaps, onlyMissing) { id ->
         when (id) {
             "backgroundLocation" ->
-                if (context.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) !=
-                    android.content.pm.PackageManager.PERMISSION_GRANTED
-                ) {
-                    permissions.launch(
-                        arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION),
-                    )
+                if (!context.granted(Manifest.permission.ACCESS_FINE_LOCATION)) {
+                    askLocation()
                 } else {
                     context.startActivity(
                         Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}")),
@@ -402,7 +427,7 @@ private fun ReceiverState.tone() =
     when (status) {
         "Scanning" -> Tone.Ok
         "Idle", "Starting" -> Tone.Off
-        // An Operator's pause is routine; a self-pause (battery, heat) is a warning, as on the website.
+        // An Operator's pause is routine; a self-pause (heat) is a warning, as on the website.
         "Paused" -> if (reason == "paused by an Operator") Tone.Off else Tone.Warn
         else -> Tone.Crit
     }
@@ -471,8 +496,11 @@ internal fun StatusScreen(
 }
 
 @Composable
-internal fun SectionHeading(text: String) {
-    Text(text, style = MaterialTheme.typography.titleSmall, modifier = Modifier.padding(top = 24.dp, bottom = 4.dp))
+internal fun SectionHeading(
+    text: String,
+    modifier: Modifier = Modifier,
+) {
+    Text(text, style = MaterialTheme.typography.titleSmall, modifier = modifier.padding(top = 24.dp, bottom = 4.dp))
 }
 
 @Composable

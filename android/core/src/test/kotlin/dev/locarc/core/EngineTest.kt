@@ -255,7 +255,7 @@ class EngineTest {
         }
 
     @Test
-    fun `on battery the window is the Fix window only, low battery self-pauses`() =
+    fun `on battery the window is the Fix window only, low battery keeps scanning`() =
         runTest {
             val w = world()
             w.engine.onConditions(Conditions(battery = 0.6, charging = false))
@@ -277,11 +277,12 @@ class EngineTest {
                     .jsonObject
             assertEquals("short", window.s("mode"))
             assertEquals("battery", window.s("reason"))
-            w.engine.onConditions(Conditions(battery = 0.15, charging = false))
-            advanceTimeBy(1.minutes)
-            assertEquals("Paused", w.engine.state.value.status)
-            assertEquals(
-                "battery",
+            val before = w.backend.readings().size
+            w.engine.onConditions(Conditions(battery = 0.05, charging = false))
+            advanceTimeBy(2.minutes)
+            assertEquals("Scanning", w.engine.state.value.status)
+            assertTrue(w.backend.readings().size > before)
+            assertNull(
                 w.backend.syncs
                     .last()
                     .getValue("heartbeat")
