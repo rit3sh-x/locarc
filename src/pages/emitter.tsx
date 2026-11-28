@@ -14,12 +14,13 @@ import { channelColour, coords, metres, mhz } from "../lib/channels";
 import { circle, occupancyText, spanText, useBoard } from "../lib/emitters";
 import { useFleet } from "../lib/fleet";
 import { receiverMarkers } from "../lib/mapData";
-import { dateTime, relative, useNow } from "../lib/time";
+import { ago, dateTime, useNow } from "../lib/time";
 import { Section } from "./settings";
 
 const MapCanvas = lazy(() => import("../components/map/map-canvas"));
 const route = getRouteApi("/app/emitters/$freqHz");
 const DAY = 86_400_000;
+const HISTORY_PAGE = 200;
 const RANGES = [
   { key: "1d", label: "24 hours", ms: DAY },
   { key: "7d", label: "7 days", ms: 7 * DAY },
@@ -123,7 +124,7 @@ export function EmitterPage() {
                 <dt className="text-muted">First Fix</dt>
                 <dd>{dateTime(activity.firstFixAt)}</dd>
                 <dt className="text-muted">Last located</dt>
-                <dd>{relative(activity.lastLocatedAt, now)}</dd>
+                <dd>{ago(activity.lastLocatedAt, now)}</dd>
                 <dt className="text-muted">Fixes stored</dt>
                 <dd className="num">{activity.fixCount}</dd>
               </dl>
@@ -137,7 +138,7 @@ export function EmitterPage() {
             )}
           </Section>
           {full && (
-            <Section title={`Latest full Fix · ${relative(full.at, now)}`}>
+            <Section title={`Latest full Fix · ${ago(full.at, now)}`}>
               <p className="num text-xs">
                 {coords(full.lat, full.lng)} · 95% region ≈ {metres(full.uncertaintyM)} across
               </p>
@@ -199,6 +200,7 @@ export function EmitterPage() {
                   rules: { heard: true, moved: true, silent: true },
                   critical: false,
                   home: null,
+                  create: true,
                 });
                 setNaming(false);
                 toast.success("Added to the Watchlist");
@@ -341,25 +343,50 @@ function WatchSettings({
 function EmitterHistory({ freqHz, watched }: { freqHz: number; watched: boolean }) {
   const convex = useConvex();
   const [range, setRange] = useState<(typeof RANGES)[number]["key"]>("1d");
-  const [rows, setRows] = useState<Doc<"fixes">[] | null>(null);
+  // The window is fixed when the range is read, so "Show older" continues the same query.
+  const [pages, setPages] = useState<{
+    from: number;
+    to: number;
+    rows: Doc<"fixes">[];
+    cursor: string;
+    done: boolean;
+  } | null>(null);
   useEffect(() => {
     let cancelled = false;
     const ms = RANGES.find((r) => r.key === range)?.ms ?? DAY;
     const to = Date.now();
+    const from = to - ms;
     void convex
       .query(api.emitters.history, {
         freqHz,
-        from: to - ms,
+        from,
         to,
-        paginationOpts: { numItems: 200, cursor: null },
+        paginationOpts: { numItems: HISTORY_PAGE, cursor: null },
       })
       .then((r) => {
-        if (!cancelled) setRows(r.page);
+        if (!cancelled)
+          setPages({ from, to, rows: r.page, cursor: r.continueCursor, done: r.isDone });
       });
     return () => {
       cancelled = true;
     };
   }, [convex, freqHz, range]);
+  const rows = pages?.rows;
+  const showOlder = async () => {
+    if (!pages) return;
+    const r = await convex.query(api.emitters.history, {
+      freqHz,
+      from: pages.from,
+      to: pages.to,
+      paginationOpts: { numItems: HISTORY_PAGE, cursor: pages.cursor },
+    });
+    // Dropped when the range changed (or a second click landed) while this page was read.
+    setPages((current) =>
+      current === pages
+        ? { ...pages, rows: [...pages.rows, ...r.page], cursor: r.continueCursor, done: r.isDone }
+        : current,
+    );
+  };
   return (
     <Section
       title="History"
@@ -395,6 +422,16 @@ function EmitterHistory({ freqHz, watched }: { freqHz: number; watched: boolean 
             </tbody>
           </table>
         </div>
+      )}
+      {pages && !pages.done && (
+        <Button
+          size="sm"
+          variant="ghost"
+          className="justify-self-start"
+          onClick={() => showOlder().catch(toast.error)}
+        >
+          Show older
+        </Button>
       )}
       {!watched && (
         <p className="text-xs text-muted">

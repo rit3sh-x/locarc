@@ -13,13 +13,20 @@ export type BoardRow = BoardItem & {
 
 /** Decodes a packed board (the latest, or one Scan's) into rows the pages render. */
 export function boardRows(
-  board: { rasterHz: number; receivers: { id: string; name: string }[]; items: ArrayBuffer } | null,
+  board: {
+    rasterHz: number;
+    receivers: { id: string; name: string }[];
+    items: ArrayBuffer;
+    /** Channels named by a Watchlist frequency off the raster. */
+    named: { ch: number; freqHz: number }[];
+  } | null,
 ): BoardRow[] {
   if (!board) return [];
   const r = board.rasterHz;
+  const named = new Map(board.named.map((n) => [n.ch, n.freqHz]));
   return decodeBoard(board.items).map((it) => ({
     ...it,
-    freqHz: it.ch * r,
+    freqHz: named.get(it.ch) ?? it.ch * r,
     lowHz: it.firstCh * r - r / 2,
     highHz: (it.firstCh + it.widthCh) * r - r / 2,
     loudestName: it.heard > 0 ? (board.receivers[it.loudest]?.name ?? null) : null,

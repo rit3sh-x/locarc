@@ -6,6 +6,7 @@ import android.hardware.usb.UsbEndpoint
 import android.hardware.usb.UsbInterface
 import android.hardware.usb.UsbManager
 import android.hardware.usb.UsbRequest
+import android.os.SystemClock
 import dev.locarc.core.DeviceInfo
 import dev.locarc.core.Fault
 import dev.locarc.core.HackRfDriver
@@ -21,7 +22,6 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.TimeoutException
-import kotlin.math.ceil
 
 /**
  * Pure-Kotlin HackRF One driver over Android's USB host API: libhackrf's vendor requests plus
@@ -42,6 +42,12 @@ class UsbHackRf(
     @Volatile private var streaming = false
     private var last: ByteArray? = null
 
+    /**
+     * Until then (elapsedRealtime) Android's "Open Locarc?" dialog may still be up: no access yet is
+     * a HackRF that isn't there yet, not a refusal to report.
+     */
+    @Volatile var grantPendingUntil = 0L
+
     init {
         repeat(POOL) { pool.add(ByteArray(REQUEST_BYTES)) }
     }
@@ -51,28 +57,41 @@ class UsbHackRf(
             val device =
                 usb.deviceList.values.firstOrNull { it.vendorId == VID && it.productId == PID }
                     ?: throw HackRfException(Fault.DETACHED, "no HackRF on the bus")
-            if (!usb.hasPermission(device)) throw HackRfException(Fault.PERMISSION_DENIED, "USB permission not granted")
-            val c = usb.openDevice(device) ?: throw HackRfException(Fault.OPEN_FAILED, "openDevice returned null")
-            val i = device.getInterface(0)
-            if (!c.claimInterface(i, true)) {
-                c.close()
-                throw HackRfException(Fault.OPEN_FAILED, "claimInterface failed")
+            if (!usb.hasPermission(device)) {
+                val asking = SystemClock.elapsedRealtime() < grantPendingUntil
+                throw HackRfException(if (asking) Fault.DETACHED else Fault.PERMISSION_DENIED, "USB permission not granted")
             }
-            conn = c
-            intf = i
-            rx =
-                (0 until i.endpointCount).map(i::getEndpoint).first {
-                    it.type == UsbConstants.USB_ENDPOINT_XFER_BULK && it.direction == UsbConstants.USB_DIR_IN
-                }
-            gone = false
-            val raw = c.rawDescriptors
-            val usbApi = (raw[12].toInt() and 0xff) or ((raw[13].toInt() and 0xff) shl 8)
-            val serial =
-                runCatching {
-                    val b = ByteBuffer.wrap(input(18, 24)).order(ByteOrder.LITTLE_ENDIAN)
-                    (2 until 6).joinToString("") { "%08x".format(b.getInt(it * 4)) }
-                }.getOrDefault("unknown")
-            DeviceInfo(input(14, 1)[0].toInt() and 0xff, String(input(15, 255)).trimEnd('\u0000'), serial, usbApi)
+            try {
+                val c = usb.openDevice(device) ?: throw HackRfException(Fault.OPEN_FAILED, "openDevice returned null")
+                conn = c
+                val i = device.getInterface(0)
+                if (!c.claimInterface(i, true)) throw HackRfException(Fault.OPEN_FAILED, "claimInterface failed")
+                intf = i
+                rx =
+                    (0 until i.endpointCount).map(i::getEndpoint).first {
+                        it.type == UsbConstants.USB_ENDPOINT_XFER_BULK && it.direction == UsbConstants.USB_DIR_IN
+                    }
+                gone = false
+                val raw = c.rawDescriptors
+                val usbApi = (raw[12].toInt() and 0xff) or ((raw[13].toInt() and 0xff) shl 8)
+                val serial =
+                    runCatching {
+                        val b = ByteBuffer.wrap(input(18, 24)).order(ByteOrder.LITTLE_ENDIAN)
+                        (2 until 6).joinToString("") { "%08x".format(b.getInt(it * 4)) }
+                    }.getOrDefault("unknown")
+                DeviceInfo(input(14, 1)[0].toInt() and 0xff, String(input(15, 255)).trimEnd('\u0000'), serial, usbApi)
+            } catch (e: Exception) {
+                // A HackRF that hangs or leaves mid-open is a fault for the recovery ladder, never a crash:
+                // the half-open connection is closed and the engine hears the only exception it expects.
+                val c = conn
+                conn = null
+                intf?.let { runCatching { c?.releaseInterface(it) } }
+                intf = null
+                runCatching { c?.close() }
+                if (e is HackRfException) throw e
+                val left = usb.deviceList.values.none { it.vendorId == VID && it.productId == PID }
+                throw HackRfException(if (left) Fault.DETACHED else Fault.OPEN_FAILED, e.message ?: "open failed")
+            }
         }
 
     override suspend fun configure(
@@ -90,16 +109,14 @@ class UsbHackRf(
     override suspend fun startSweep(plan: SweepPlan) =
         io {
             stopStream()
-            // libhackrf takes at most 10 ranges, in whole MHz, each a multiple of the 20 MHz step.
-            val ranges = mergeRanges(plan.segments.map { (it.startHz / 1_000_000).toInt() to ceil(it.endHz / 1e6).toInt() }, MAX_RANGES)
+            val ranges = plan.sweepRanges()
             val data = ByteBuffer.allocate(9 + 4 * ranges.size).order(ByteOrder.LITTLE_ENDIAN)
             data.putInt(SweepPlan.TUNE_HZ.toInt())
             data.putInt(TUNE_OFFSET.toInt())
             data.put(INTERLEAVED)
-            for ((lo, hi) in ranges) {
-                val steps = ceil((hi - lo) / 20.0).toInt().coerceAtLeast(1)
+            for ((lo, end) in ranges) {
                 data.putShort(lo.toShort())
-                data.putShort((lo + steps * 20).toShort())
+                data.putShort(end.toShort())
             }
             out(26, BYTES_PER_TUNE and 0xffff, BYTES_PER_TUNE ushr 16, data.array())
             out(1, MODE_RX_SWEEP)
@@ -265,7 +282,6 @@ class UsbHackRf(
         private const val INTERLEAVED: Byte = 1
         private const val TUNE_OFFSET = 7_500_000L
         private const val BYTES_PER_TUNE = 16_384
-        private const val MAX_RANGES = 10
 
         // MAX2837 baseband filter steps (libhackrf max2837_ft).
         private val FILTERS =
@@ -287,19 +303,5 @@ class UsbHackRf(
                 24_000_000,
                 28_000_000,
             )
-
-        /** Joins the closest neighbours until at most [max] ranges remain (libhackrf's limit). */
-        fun mergeRanges(
-            ranges: List<Pair<Int, Int>>,
-            max: Int,
-        ): List<Pair<Int, Int>> {
-            val r = ranges.sortedBy { it.first }.toMutableList()
-            while (r.size > max) {
-                val i = (0 until r.size - 1).minBy { r[it + 1].first - r[it].second }
-                r[i] = r[i].first to r[i + 1].second
-                r.removeAt(i + 1)
-            }
-            return r
-        }
     }
 }

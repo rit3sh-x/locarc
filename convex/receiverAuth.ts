@@ -4,6 +4,7 @@ import { v } from "convex/values";
 import { internal } from "./_generated/api";
 import type { Id } from "./_generated/dataModel";
 import { action, env, internalMutation, internalQuery } from "./_generated/server";
+import { updateFleet } from "./emitters";
 import { applyHealth, logEvent, rearmDeadMan } from "./health";
 import { randomToken, sha256Hex } from "./lib/crypto";
 import { fail } from "./lib/errors";
@@ -85,6 +86,16 @@ export const redeem = internalMutation({
       pairedAt: now,
       removedAt: null,
     });
+    // Removing took it off the phones' fleet map, and a pin is put back by nothing else: sync
+    // only places live Receivers.
+    const pin = receiver.config.position;
+    if (pin.mode === "pinned")
+      await updateFleet(
+        ctx,
+        receiver,
+        { lat: pin.lat, lng: pin.lng, accuracyM: 0, pinned: true },
+        now,
+      );
     const status = await ctx.db
       .query("receiverStatus")
       .withIndex("by_receiver", (q) => q.eq("receiver", receiver._id))

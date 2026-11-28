@@ -29,6 +29,12 @@ export function relative(at: number, now: number): string {
   return "";
 }
 
+/**
+ * `relative` for something that has happened. `now` is the last tick, so a time the server
+ * stamped since then is a few seconds ahead of it and would read "in 4 seconds".
+ */
+export const ago = (at: number, now: number) => relative(Math.min(at, now), now);
+
 const timeFmt = new Intl.DateTimeFormat("en-GB", { hour: "2-digit", minute: "2-digit" });
 const dateTimeFmt = new Intl.DateTimeFormat("en-GB", {
   day: "numeric",

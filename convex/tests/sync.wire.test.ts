@@ -75,10 +75,12 @@ test("the sample sync request is accepted and the reply keeps the sample's shape
   expect(reply.board).not.toBeNull();
   expect(reply.fleet?.items).toHaveLength(1);
 
+  // The HTTP API's `json` format: Convex JSON, except bytes come back as plain base64 strings.
+  const httpJson = JSON.stringify(convexToJson(reply as unknown as Value), (_, v) =>
+    v !== null && typeof v === "object" && typeof v.$bytes === "string" ? v.$bytes : v,
+  );
   const wire = JSON.parse(
-    JSON.stringify(convexToJson(reply as unknown as Value))
-      .replaceAll(runId, "$RUN_ID")
-      .replaceAll(receiverId, "$RECEIVER_ID"),
+    httpJson.replaceAll(runId, "$RUN_ID").replaceAll(receiverId, "$RECEIVER_ID"),
   );
   if (process.env.WRITE_WIRE) {
     writeFileSync(
@@ -86,7 +88,7 @@ test("the sample sync request is accepted and the reply keeps the sample's shape
       `${JSON.stringify(
         {
           comment:
-            "A sample sync reply as the HTTP API returns it (Convex JSON). The Kotlin client must parse it; `board.items` decodes with wire/board.golden.json's layout. Regenerate with WRITE_WIRE=1 bun test convex/sync.wire.test.ts.",
+            "A sample sync reply as the HTTP API returns it (format json: bytes are plain base64 strings). The Kotlin client must parse it; `board.items` decodes with wire/board.golden.json's layout. Regenerate with WRITE_WIRE=1 bun test convex/sync.wire.test.ts.",
           value: wire,
         },
         null,

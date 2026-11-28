@@ -29,7 +29,8 @@ export function ReleasesPage() {
     <div className="grid grid-cols-1 gap-4">
       <h1 className="sr-only">Releases</h1>
       {releases.candidate ? (
-        <Candidate release={releases.candidate} />
+        // Keyed by the build: ticks made while testing one candidate never carry to its successor.
+        <Candidate key={releases.candidate._id} release={releases.candidate} />
       ) : (
         <Section title="Candidate">
           <p className="text-muted">

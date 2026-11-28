@@ -2,6 +2,7 @@ import { paginationOptsValidator } from "convex/server";
 import { v } from "convex/values";
 import type { Doc } from "./_generated/dataModel";
 import { type MutationCtx, mutation, type QueryCtx, query } from "./_generated/server";
+import { LEARNING_MS } from "./lib/alertRules";
 import {
   orgConfigDiff,
   orgConfigValidator,
@@ -88,7 +89,11 @@ export async function saveValues(
   let saved = await writeOrgConfig(ctx, org, values, author, diff);
   const before = version.values;
   if (!sameSegments(before.segments, values.segments)) {
-    const planChange = { at: Date.now(), previousSegments: before.segments };
+    const at = Date.now();
+    // A second edit inside the first one's 24 h keeps the plan from before both: what the first
+    // edit added is still being learned.
+    const open = org.planChange && at < org.planChange.at + LEARNING_MS ? org.planChange : null;
+    const planChange = { at, previousSegments: open?.previousSegments ?? before.segments };
     await ctx.db.patch("organization", org._id, { planChange });
     saved = { ...saved, planChange };
   }

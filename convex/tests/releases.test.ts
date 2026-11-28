@@ -89,7 +89,7 @@ test("promote needs the checklist, tells every Receiver, and keeps two releases"
   ).toBe(103);
 });
 
-test("the APK route serves the promoted APK only to an active Receiver on its current pairing", async () => {
+test("the APK route sends only an active Receiver on its current pairing to the promoted APK", async () => {
   const t = makeTest();
   const op = await setUp(t);
   const { receiverId, code } = await op.mutation(api.receivers.createPending, { name: "A" });
@@ -106,9 +106,13 @@ test("the APK route serves the promoted APK only to an active Receiver on its cu
     url: `${process.env.CONVEX_SITE_URL}${APK_PATH}`,
     sha256: release.sha256,
   });
+  // A redirect to the file, not its bytes: an HTTP action's reply stops at 20 MiB, under an APK.
   const ok = await phone.fetch(APK_PATH);
-  expect(ok.status).toBe(200);
-  expect(await ok.text()).toBe("the real apk bytes");
+  expect(ok.status).toBe(302);
+  expect(ok.headers.get("Location")).toBe(
+    await t.run((ctx) => ctx.storage.getUrl(release.storageId)),
+  );
+  expect(await ok.text()).toBe("");
   expect((await t.fetch(APK_PATH)).status).toBe(401);
 
   // A token from before a re-pair, then the removed Receiver's own: both refused.
@@ -117,7 +121,7 @@ test("the APK route serves the promoted APK only to an active Receiver on its cu
   const again = await op.mutation(api.receivers.repair, { receiverId });
   await t.action(api.receiverAuth.pair, { code: again.code });
   expect((await stale.fetch(APK_PATH)).status).toBe(401);
-  expect((await phone.fetch(APK_PATH)).status).toBe(200);
+  expect((await phone.fetch(APK_PATH)).status).toBe(302);
   await op.mutation(api.receivers.remove, { receiverId });
   expect((await phone.fetch(APK_PATH)).status).toBe(403);
 });

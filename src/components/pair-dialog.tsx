@@ -31,9 +31,12 @@ export function PairDialogContent({ repair }: { repair?: { id: Id<"receivers">; 
   }, null);
 
   const issueRepair = async () => {
-    if (!repair) return;
+    // An expired code is renewed for the Receiver it was issued to, which a new one has no
+    // `repair` for.
+    const receiverId = issued?.receiverId ?? repair?.id;
+    if (!receiverId) return;
     try {
-      setIssued({ receiverId: repair.id, ...(await repairMutation({ receiverId: repair.id })) });
+      setIssued({ receiverId, ...(await repairMutation({ receiverId })) });
     } catch (e) {
       toast.error(e);
     }

@@ -1,18 +1,23 @@
 import { Link } from "@tanstack/react-router";
 import { useConvex, useMutation, useQuery } from "convex/react";
 import type { FunctionReturnType } from "convex/server";
-import { useActionState, useState } from "react";
+import { useActionState, useRef, useState } from "react";
 import { api } from "@/convex/_generated/api";
 import { AlertRow, AlertsFeed } from "../components/alerts-feed";
 import { EmptyState } from "../components/empty-state";
 import { Button } from "../components/ui/button";
 import { Input, Label } from "../components/ui/input";
+import { toast } from "../components/ui/toast";
 import { mhz } from "../lib/channels";
 import { spanText } from "../lib/emitters";
 import { errorMessage } from "../lib/errors";
-import { relative, useNow } from "../lib/time";
+import { ago, useNow } from "../lib/time";
 
 type History = FunctionReturnType<typeof api.alerts.history>;
+type HistoryFilters = {
+  state?: "open" | "acknowledged" | "resolved";
+  severity?: "critical" | "warning";
+};
 
 export function WatchlistPage() {
   const entries = useQuery(api.watchlist.list);
@@ -29,6 +34,7 @@ export function WatchlistPage() {
         rules: { heard: true, moved: true, silent: true },
         critical: false,
         home: null,
+        create: true,
       });
       return null;
     } catch (e) {
@@ -94,7 +100,7 @@ export function WatchlistPage() {
                           .join(" · ") || "none"}
                       </td>
                       <td className="px-3 py-2 text-muted">
-                        {e.lastLocatedAt ? relative(e.lastLocatedAt, now) : "never"}
+                        {e.lastLocatedAt ? ago(e.lastLocatedAt, now) : "never"}
                       </td>
                       <td className="num px-3 py-2">{e.openAlerts}</td>
                     </tr>
@@ -139,26 +145,34 @@ export function WatchlistPage() {
 /** 90 days of alerts, one-shot pages with filters (never a subscription). */
 function AlertHistory({ now }: { now: number }) {
   const convex = useConvex();
-  const [filters, setFilters] = useState<{
-    state?: "open" | "acknowledged" | "resolved";
-    severity?: "critical" | "warning";
-  }>({});
+  const [filters, setFilters] = useState<HistoryFilters>({});
   const [pages, setPages] = useState<{
+    filters: HistoryFilters;
     rows: History["page"];
-    cursor: string | null;
+    cursor: string;
     done: boolean;
   } | null>(null);
+  const latest = useRef(0);
 
-  const load = async (more: boolean) => {
+  /** A first page under `f`, or the next page of `older`: a cursor only continues its own query. */
+  const load = async (f: HistoryFilters, older: typeof pages) => {
+    const request = ++latest.current;
     const r = await convex.query(api.alerts.history, {
-      ...filters,
-      paginationOpts: { numItems: 30, cursor: more ? (pages?.cursor ?? null) : null },
+      ...f,
+      paginationOpts: { numItems: 30, cursor: older?.cursor ?? null },
     });
+    if (request !== latest.current) return;
     setPages({
-      rows: [...(more ? (pages?.rows ?? []) : []), ...r.page],
+      filters: f,
+      rows: [...(older?.rows ?? []), ...r.page],
       cursor: r.continueCursor,
       done: r.isDone,
     });
+  };
+  // Once the history has been asked for, it follows the filters: it never shows rows they exclude.
+  const choose = (f: HistoryFilters) => {
+    setFilters(f);
+    if (latest.current > 0) load(f, null).catch(toast.error);
   };
 
   return (
@@ -170,7 +184,7 @@ function AlertHistory({ now }: { now: number }) {
           className="h-8 rounded-md border border-line bg-surface px-2 text-sm"
           value={filters.state ?? ""}
           onChange={(e) =>
-            setFilters({ ...filters, state: (e.target.value || undefined) as typeof filters.state })
+            choose({ ...filters, state: (e.target.value || undefined) as typeof filters.state })
           }
         >
           <option value="">Any state</option>
@@ -183,7 +197,7 @@ function AlertHistory({ now }: { now: number }) {
           className="h-8 rounded-md border border-line bg-surface px-2 text-sm"
           value={filters.severity ?? ""}
           onChange={(e) =>
-            setFilters({
+            choose({
               ...filters,
               severity: (e.target.value || undefined) as typeof filters.severity,
             })
@@ -193,7 +207,7 @@ function AlertHistory({ now }: { now: number }) {
           <option value="critical">Critical</option>
           <option value="warning">Warning</option>
         </select>
-        <Button size="sm" onClick={() => load(false)}>
+        <Button size="sm" onClick={() => load(filters, null).catch(toast.error)}>
           {pages ? "Reload" : "Load history"}
         </Button>
       </div>
@@ -205,7 +219,12 @@ function AlertHistory({ now }: { now: number }) {
             ))}
           </ul>
           {!pages.done && (
-            <Button size="sm" variant="ghost" className="m-2" onClick={() => load(true)}>
+            <Button
+              size="sm"
+              variant="ghost"
+              className="m-2"
+              onClick={() => load(pages.filters, pages).catch(toast.error)}
+            >
               Show older
             </Button>
           )}

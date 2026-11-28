@@ -14,6 +14,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
@@ -148,6 +150,9 @@ class Engine(
     private var conditions = Conditions()
     private var selfPause: String? = null
 
+    /** The backend refused this version outright; no control document takes that back. */
+    private var refused = false
+
     // Position.
     private var position: PositionFix? = null
     private var sentPosition: PositionFix? = null
@@ -162,9 +167,12 @@ class Engine(
     private var ladderMax = 0
     private var cleanSince = 0L
     private val faults = mutableMapOf<String, Int>()
-    private var detachedSince: Long? = null
+
+    /** On the phone's own clock: a sync can still correct that clock, and this with it. */
+    private var detachedAt: Long? = null
     private val detaches = ArrayDeque<Long>()
     private var flapBackoff = 0
+    private var openRetry: Job? = null
     private var processor: SweepProcessor? = null
 
     /** The ladder ran out: nothing more until someone replugs the HackRF. */
@@ -173,10 +181,22 @@ class Engine(
     // Readings and sync.
     private var clippedHz = listOf<Double>()
     private var dropped = 0
-    private var boardAt = stateFile.getLong("boardAt")
-    private var fleetAt = stateFile.getLong("fleetAt")
+
+    // Not kept across restarts: the board and fleet live in memory, so a fresh start asks for both.
+    private var boardAt: Long? = null
+    private var fleetAt: Long? = null
     private var lastError: String? = null
     private val syncNow = Channel<Unit>(Channel.CONFLATED)
+    private val openLock = Mutex()
+
+    /**
+     * Control documents, self-pauses and the like are acted on one at a time: each can wait out
+     * a window or a calibration, and the next must see what that one left behind.
+     */
+    private val controlLock = Mutex()
+
+    /** What the website shows of this phone, as last published; a change is reported at once. */
+    private var shown: List<Any?>? = null
     private var scanJob: Job? = null
     private var scanKey: String? = null
     private var interrupt: String? = null
@@ -195,6 +215,8 @@ class Engine(
         scope.launch { syncLoop() }
         requestSync()
         publish()
+        // A HackRF already plugged in shows as connected now, not at the next Scan.
+        scope.launch { open() }
     }
 
     fun shutdown() {
@@ -211,25 +233,32 @@ class Engine(
 
     fun onControl(doc: ControlDoc?) =
         scope.launch {
-            if (doc == null || stopped) return@launch
-            control = doc
-            if (accepted?.first != doc.configV && rejected?.first != doc.configV) {
-                val problem = doc.config.problem()
-                if (problem == null) {
-                    accepted = doc.configV to doc.config
-                    rejected = null
-                } else {
-                    rejected = doc.configV to problem
+            if (doc == null) return@launch
+            controlLock.withLock {
+                if (stopped) return@launch
+                control = doc
+                if (accepted?.first != doc.configV && rejected?.first != doc.configV) {
+                    val problem = doc.config.problem()
+                    if (problem == null) {
+                        accepted = doc.configV to doc.config
+                        rejected = null
+                    } else {
+                        rejected = doc.configV to problem
+                    }
                 }
+                for (c in doc.commands.sortedBy { it.seq }) if (c.seq > handledSeq && c.kind == "calibrate") calibrate(c)
+                doc.release?.let { if (it.versionCode > appVersionCode) onRelease(it) }
+                // The oldest version the promoted release lets a phone stay on: below it, no scanning.
+                val unsupported = doc.release?.minSupported?.let { appVersionCode < it } == true
+                _state.update { it.copy(tooOld = refused || unsupported) }
+                reconcile()
             }
-            for (c in doc.commands.sortedBy { it.seq }) if (c.seq > handledSeq && c.kind == "calibrate") calibrate(c)
-            doc.release?.let { if (it.versionCode > appVersionCode) onRelease(it) }
-            reconcile()
             // Any Operator action (Start, a config push, a pause) is answered at once.
             requestSync()
             publish()
         }
 
+    /** [fix] is stamped on the phone's own clock; it is sent on the corrected one. */
     fun onLocation(fix: PositionFix) =
         scope.launch {
             position = fix
@@ -252,13 +281,13 @@ class Engine(
             // Low battery never pauses: a Receiver scans until the phone dies. Only heat does.
             selfPause = if (thermalAtLeast(c.thermal, "severe")) "thermal" else null
             if (selfPause != before) {
-                reconcile()
+                controlLock.withLock { reconcile() }
                 requestSync()
             }
             publish()
         }
 
-    /** The HackRF was plugged in; it is opened at the next boundary. */
+    /** The HackRF was plugged in: opened at once, so the phone and website show it straight away. */
     fun onAttached() {
         scope.launch {
             if (needsReplug) {
@@ -268,6 +297,21 @@ class Engine(
                 device = null
             }
             if (hackrfState == "needs_attention" || hackrfState == "needs_permission") hackrfState = "detached"
+            if (device == null) open()
+            publish()
+        }
+    }
+
+    /** The HackRF was unplugged. Mid-window the failed read already said so. */
+    fun onDetached() {
+        scope.launch {
+            if (device != null && !inWindow) {
+                detached()
+            } else if (device == null && hackrfState == "needs_permission") {
+                // Pulled out before anyone allowed it: nothing is left to grant access to.
+                hackrfState = "detached"
+                detachedAt = detachedAt ?: local.now()
+            }
             publish()
         }
     }
@@ -286,7 +330,7 @@ class Engine(
         return doc.run
     }
 
-    /** Starts, keeps or stops the scan job to match the Run, pauses and phone conditions. */
+    /** Starts, keeps or stops the scan job to match the Run, pauses and phone conditions. Under [controlLock]. */
     private suspend fun reconcile() {
         val run = shouldScan()
         val key = run?.let { "${it.runId}" }
@@ -306,7 +350,7 @@ class Engine(
         scanJob = null
         if (run == null) {
             runCatching { if (sweeping != null) driver.stop() }
-            sweeping = null
+            radioOff()
             publish()
             return
         }
@@ -315,33 +359,65 @@ class Engine(
 
     private fun shortWindow(): Boolean = !conditions.charging || thermalAtLeast(conditions.thermal, "light")
 
-    private suspend fun waitUntil(t: Long) {
-        val ms = t - clock.now()
-        if (ms > 0) delay(ms)
+    /**
+     * Waits for [t] on the corrected clock, a slice at a time: a sync can move that clock by days
+     * under the wait (a phone never synced before, a stepped wall clock). False once [valid] fails.
+     */
+    private suspend fun waitUntil(
+        t: Long,
+        valid: () -> Boolean = { true },
+    ): Boolean {
+        while (valid()) {
+            val ms = t - clock.now()
+            if (ms <= 0) return true
+            delay(min(ms, WAIT_SLICE_MS))
+        }
+        return false
+    }
+
+    /** The Scan to listen to: [k] while the clock is before or inside it, else the next boundary's. */
+    private fun RunInfo.dueScan(k: Long): Long {
+        val next = max(0, scanAt(clock.now()) + 1)
+        return if (k == next || k == next - 1) k else next
     }
 
     private suspend fun scanLoop(run: RunInfo) {
-        // Join at the next boundary: never mid-window, never mixing Runs.
-        var k = max(0, run.scanAt(clock.now()) + 1)
-        while (scope.isActive && run.inRun(k) && interrupt == null) {
-            val start = run.boundary(k)
-            val next = run.boundary(k + 1)
-            val end = if (shortWindow()) start + run.fixWindowMs else next - run.uploadMarginMs
-            _state.update { it.copy(run = run, scanK = k, nextBoundary = start) }
-            // The radio rests between windows when the gap is long.
-            if (start - clock.now() > IDLE_RADIO_MS && sweeping != null) {
-                runCatching { driver.stop() }
-                sweeping = null
+        try {
+            // Join at the next boundary: never mid-window, never mixing Runs.
+            var k = max(0, run.scanAt(clock.now()) + 1)
+            while (scope.isActive && interrupt == null) {
+                // Not just k + 1: the clock may have been corrected since the last window.
+                k = run.dueScan(k)
+                if (!run.inRun(k)) {
+                    // Not the end of the loop: a clock that is ahead puts k past a burst's end until a
+                    // sync corrects it. The Run's own end stops this job.
+                    _state.update { it.copy(scanK = null, nextBoundary = null) }
+                    delay(WAIT_SLICE_MS)
+                    continue
+                }
+                val start = run.boundary(k)
+                val next = run.boundary(k + 1)
+                val end = if (shortWindow()) start + run.fixWindowMs else next - run.uploadMarginMs
+                _state.update { it.copy(run = run, scanK = k, nextBoundary = start) }
+                // The radio rests between windows when the gap is long.
+                if (start - clock.now() > IDLE_RADIO_MS && sweeping != null) {
+                    runCatching { driver.stop() }
+                    radioOff()
+                    publish()
+                }
+                if (!waitUntil(start - SETTLE_MS) { run.dueScan(k) == k }) continue
+                val upload = window(run, k, start, end)
+                if (upload != null) {
+                    outbox.putReading(upload)
+                    requestSync()
+                }
+                publish()
+                if (upload?.stopReason != null && interrupt != null) break
+                k++
             }
-            waitUntil(start - SETTLE_MS)
-            val upload = window(run, k, start, end)
-            if (upload != null) {
-                outbox.putReading(upload)
-                requestSync()
-            }
-            publish()
-            if (upload?.stopReason != null && interrupt != null) break
-            k++
+        } finally {
+            // Status shows a Scan and its countdown only while this loop runs.
+            _state.update { it.copy(scanK = null, nextBoundary = null) }
         }
     }
 
@@ -355,11 +431,11 @@ class Engine(
         val cfg = accepted?.second
         val tuning = Tuning(cfg?.lnaDb ?: 32, cfg?.vgaDb ?: 20, cfg?.amp ?: false, cfg?.ppm ?: 0.0, cfg?.offsetDb ?: 0.0)
         if (!prepare(run.plan, tuning)) {
-            waitUntil(end)
+            waitUntil(end) { run.dueScan(k) == k }
             return null
         }
         val proc = processor!!
-        waitUntil(start)
+        if (!waitUntil(start) { run.dueScan(k) == k }) return null
         withContext(radio) { proc.startWindow(tuning, start + run.fixWindowMs) }
         inWindow = true
         try {
@@ -383,6 +459,9 @@ class Engine(
         publish()
         var empty = 0
         while (clock.now() < end && !needsReplug) {
+            // The clock was set back from under the window (a first sync, a stepped wall clock): it
+            // opened early, and `end` can now be days away. Nothing it heard is a Scan's.
+            if (clock.now() < start - SETTLE_MS) return null
             interrupt?.let {
                 stopReason = it
             }
@@ -459,8 +538,8 @@ class Engine(
             passes = result.passes,
             fixPasses = result.fixPasses,
             stopReason = stopReason,
-            start = startPos,
-            end = position,
+            start = startPos?.corrected(),
+            end = position?.corrected(),
             clockUncertaintyMs = clock.uncertaintyMs(),
             payload = ReadingCodec.encode(result.payload),
         )
@@ -476,6 +555,8 @@ class Engine(
         if (device?.canSweep != true) return false
         try {
             if (configured != tuning) {
+                // Forgotten first: a configure that fails part-way leaves the radio as neither.
+                configured = null
                 driver.configure(tuning, SweepProcessor.SAMPLE_RATE)
                 configured = tuning
             }
@@ -491,11 +572,26 @@ class Engine(
         return true
     }
 
-    private suspend fun open(): Boolean {
+    /** One open at a time: a plug-in and a Scan boundary can both ask. */
+    private suspend fun open(): Boolean = openLock.withLock { device != null || openNow() }
+
+    private suspend fun openNow(): Boolean {
         // Power flapping backs off before trying again.
         if (flapBackoff > 0) {
             val wait = FLAP_BACKOFF_MS[min(flapBackoff, FLAP_BACKOFF_MS.size) - 1]
-            if (clock.now() - (detaches.lastOrNull() ?: 0) < wait) return false
+            val left = wait - (clock.now() - (detaches.lastOrNull() ?: 0))
+            if (left > 0) {
+                // With no Run on, nothing else opens a HackRF that stays plugged in: one retry, when the backoff ends.
+                if (openRetry?.isActive != true) {
+                    openRetry =
+                        scope.launch {
+                            delay(min(left, wait))
+                            openRetry = null
+                            if (device == null && !needsReplug && !stopped) open()
+                        }
+                }
+                return false
+            }
         }
         hackrfState = "opening"
         return try {
@@ -503,7 +599,7 @@ class Engine(
             device = info
             configured = null
             sweeping = null
-            detachedSince = null
+            detachedAt = null
             if (!info.canSweep) {
                 hackrfState = "needs_attention"
                 count(Fault.FIRMWARE_UNSUPPORTED)
@@ -517,6 +613,8 @@ class Engine(
             val state = if (e.fault == Fault.PERMISSION_DENIED) "needs_permission" else "detached"
             if (state != hackrfState) requestSync()
             hackrfState = state
+            // No HackRF from the start is as detached as one pulled out: the backend's alert runs on this.
+            if (state == "detached") detachedAt = detachedAt ?: local.now()
             if (e.fault != Fault.DETACHED) count(e.fault)
             false
         } finally {
@@ -535,7 +633,7 @@ class Engine(
         device = null
         sweeping = null
         hackrfState = "detached"
-        detachedSince = detachedSince ?: now
+        detachedAt = detachedAt ?: local.now()
         detaches.addLast(now)
         while (detaches.isNotEmpty() && now - detaches.first() > FLAP_WINDOW_MS) detaches.removeFirst()
         if (detaches.size >= FLAP_COUNT) {
@@ -545,6 +643,12 @@ class Engine(
             flapBackoff = 0
         }
         publish()
+    }
+
+    /** The transceiver was turned off with the HackRF still open: it is no longer streaming. */
+    private fun radioOff() {
+        sweeping = null
+        if (hackrfState == "streaming") hackrfState = "ready"
     }
 
     /**
@@ -574,6 +678,7 @@ class Engine(
                     device = null
                     if (!open()) return true
                     driver.configure(tuning, SweepProcessor.SAMPLE_RATE)
+                    configured = tuning
                     driver.startSweep(plan)
                 }
                 4 -> {
@@ -588,6 +693,7 @@ class Engine(
                         return false
                     }
                     driver.configure(tuning, SweepProcessor.SAMPLE_RATE)
+                    configured = tuning
                     driver.startSweep(plan)
                 }
                 else -> {
@@ -600,7 +706,6 @@ class Engine(
                 }
             }
             sweeping = plan
-            configured = tuning
             hackrfState = "streaming"
         } catch (e: HackRfException) {
             if (e.fault == Fault.DETACHED) detached() else count(e.fault)
@@ -632,8 +737,9 @@ class Engine(
         val meter = CarrierMeter(c.referenceHz)
         try {
             if (device == null && !open()) throw HackRfException(Fault.OPEN_FAILED, "no HackRF")
-            driver.configure(tuning, CALIBRATION_RATE)
+            // Forgotten first: a configure that fails part-way has still changed the radio.
             configured = null
+            driver.configure(tuning, CALIBRATION_RATE)
             driver.startReceive(meter.tunedHz)
             sweeping = null
             val until = clock.now() + (c.durationS * 1000).toLong()
@@ -646,6 +752,7 @@ class Engine(
                 }
             }
             driver.stop()
+            radioOff()
             meter.result(tuning.gainDb)?.let { (power, offset) ->
                 outbox.putCalibration(CalibrationResult(c.session, power, offset))
             }
@@ -663,8 +770,7 @@ class Engine(
     private suspend fun syncLoop() {
         var backoff = 0
         while (scope.isActive && !stopped) {
-            val idle = if (scanJob?.isActive == true) SCANNING_SYNC_MS else IDLE_SYNC_MS
-            val wait = if (backoff > 0) BACKOFF_MS[min(backoff, BACKOFF_MS.size) - 1] else idle
+            val wait = if (backoff > 0) BACKOFF_MS[min(backoff, BACKOFF_MS.size) - 1] else IDLE_SYNC_MS
             withTimeoutOrNull(wait) { syncNow.receive() }
             if (stopped || _state.value.removed) return
             backoff =
@@ -682,8 +788,9 @@ class Engine(
                             return
                         }
                         "APP_TOO_OLD" -> {
+                            refused = true
                             _state.update { it.copy(tooOld = true) }
-                            reconcile()
+                            controlLock.withLock { reconcile() }
                             backoff + 1
                         }
                         else -> {
@@ -701,15 +808,16 @@ class Engine(
 
     /** One sync call; true when more of the outbox is waiting. */
     private suspend fun syncOnce(): Boolean {
-        dropped += outbox.expire()
-        val batch = outbox.next()
+        // Too old is judged on a clock this sync has confirmed, so after its reply.
+        val stale = outbox.stale()
+        val batch = outbox.next(stale)
         val ack = handledSeq.takeIf { it > ackSent }
         val position = pendingPosition ?: this.position?.takeIf { it != sentPosition }
         val req =
             SyncRequest(
                 sentAt = clock.now(),
                 heartbeat = heartbeat(),
-                position = position,
+                position = position?.corrected(),
                 readings = batch.readings.map { it.second },
                 ackSeq = ack,
                 boardSince = boardAt,
@@ -729,9 +837,15 @@ class Engine(
             sentPosition = position
             pendingPosition = null
         }
-        faults.clear()
-        ladderMax = ladder
-        dropped = 0
+        // Only what this heartbeat carried is settled: a fault can be counted while it is on its way.
+        val reported = req.heartbeat.hackrf
+        for ((code, n) in reported.faults) {
+            val left = (faults[code] ?: 0) - n
+            if (left > 0) faults[code] = left else faults.remove(code)
+        }
+        // The highest level since this heartbeat, as the contract has it, not the level the ladder stands at.
+        if (ladderMax <= reported.ladder) ladderMax = 0
+        dropped = outbox.expire(stale)
         reply.board?.let { b ->
             boardAt = b.at
             _state.update { it.copy(board = b) }
@@ -745,18 +859,19 @@ class Engine(
         stateFile.put(
             mapOf(
                 "ackSent" to ackSent,
-                "boardAt" to boardAt,
-                "fleetAt" to fleetAt,
                 "clockOffset" to off,
                 "clockUncertainty" to unc,
                 "clockAt" to at,
             ),
         )
         _state.update { it.copy(lastSyncAt = clock.now()) }
-        return batch.readings.isNotEmpty() && outbox.next().readings.isNotEmpty()
+        return (batch.readings.isNotEmpty() || stale.isNotEmpty()) && outbox.next().readings.isNotEmpty()
     }
 
     private fun clockLocalNow() = local.now()
+
+    /** A fix as it is sent: moved from the phone's own clock onto the corrected one, as that stands now. */
+    private fun PositionFix.corrected() = copy(at = at + (clock.now() - local.now()))
 
     private suspend fun removed() {
         scanJob?.cancel()
@@ -792,7 +907,7 @@ class Engine(
                         } else {
                             faults.toMap()
                         },
-                    detachedSince = detachedSince,
+                    detachedSince = detachedAt?.let { it + (clock.now() - local.now()) },
                 ),
             clippedHz = clippedHz,
             window = heartbeatWindow(),
@@ -826,6 +941,13 @@ class Engine(
                 hackrfState == "detached" -> "Waiting" to "HackRF not connected"
                 else -> "Scanning" to (if (shortWindow()) "short window" else null)
             }
+        // Opening and streaming come and go every Scan; only the states an Operator acts on count.
+        val hackrf = hackrfState.takeIf { it == "detached" || it == "needs_permission" || it == "needs_attention" } ?: "ok"
+        val report = listOf(status, reason, hackrf, conditions.setupGaps)
+        if (report != shown) {
+            shown = report
+            requestSync()
+        }
         _state.update {
             it.copy(
                 status = status,
@@ -856,8 +978,13 @@ class Engine(
         const val FLAP_WINDOW_MS = 120_000L
         const val FLAP_COUNT = 3
         val FLAP_BACKOFF_MS = longArrayOf(30_000, 120_000, 300_000)
+        const val WAIT_SLICE_MS = 1_000L
+
+        /**
+         * The heartbeat when nothing else syncs, scanning or not: on a slow cadence the Reading
+         * uploads alone are further apart than the backend's 12 minutes to Offline.
+         */
         const val IDLE_SYNC_MS = 5 * 60_000L
-        const val SCANNING_SYNC_MS = 15 * 60_000L
         val BACKOFF_MS = longArrayOf(5_000, 15_000, 60_000, 300_000)
         const val POSITION_MIN_MS = 15_000L
         const val CALIBRATION_RATE = 10_000_000

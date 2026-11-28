@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, expect, jest, setSystemTime, test } from "bun:test";
 import { api } from "../_generated/api";
+import { learning } from "../lib/alertRules";
 import { ORG_CONFIG_DEFAULTS as D } from "../lib/config";
 import { expectCode, makeTest, setUp } from "./harness.setup";
 
@@ -51,6 +52,36 @@ test("saves are versioned, conflict-checked and restorable; the sweep plan opens
     [1, null, [1]],
   ]);
   expect(page[0]?.values).toEqual(D);
+});
+
+test("a second Sweep plan edit inside 24 h keeps learning what the first one added", async () => {
+  const t = makeTest();
+  const op = await setUp(t);
+  const plan = (...mhz: [number, number][]) => ({
+    ...D,
+    segments: mhz.map(([lo, hi]) => ({ startHz: lo * 1e6, endHz: hi * 1e6 })),
+  });
+  const learns = async (freqHz: number) => {
+    const { firstRunAt, planChange } = await op.query(api.orgConfig.current, {});
+    return learning({ firstRunAt: firstRunAt ?? 0, planChange }, freqHz, Date.now());
+  };
+  await op.mutation(api.orgConfig.save, { expectedV: 1, values: plan([400, 450]) });
+  jest.advanceTimersByTime(48 * 3_600_000);
+  await op.mutation(api.orgConfig.save, { expectedV: 2, values: plan([400, 450], [600, 700]) });
+  jest.advanceTimersByTime(5 * 60_000);
+  await op.mutation(api.orgConfig.save, {
+    expectedV: 3,
+    values: plan([400, 450], [600, 700], [800, 900]),
+  });
+  expect(await learns(650e6)).toBe(true);
+  expect(await learns(850e6)).toBe(true);
+  expect(await learns(425e6)).toBe(false);
+
+  // Once the window is over, an edit starts from the plan it replaces.
+  jest.advanceTimersByTime(25 * 3_600_000);
+  expect(await learns(650e6)).toBe(false);
+  await op.mutation(api.orgConfig.save, { expectedV: 4, values: plan([400, 450], [600, 700]) });
+  expect(await learns(650e6)).toBe(false);
 });
 
 test("invalid values are refused with their code; an unchanged save writes nothing", async () => {

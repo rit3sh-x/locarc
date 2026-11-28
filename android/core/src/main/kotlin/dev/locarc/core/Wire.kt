@@ -50,6 +50,9 @@ private fun ByteBuffer.u32(at: Int): Long = getInt(at).toLong() and 0xffffffffL
 object ReadingCodec {
     const val VERSION = 1
     const val MAX_EMITTERS = 4000
+
+    /** The most a Reading's passesOn field (u16) holds. */
+    const val MAX_PASSES = 0xffff
     private const val NONE: Short = -0x8000
 
     fun encode(p: ReadingPayload): ByteArray {

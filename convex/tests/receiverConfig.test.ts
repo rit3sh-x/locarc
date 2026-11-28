@@ -149,3 +149,32 @@ test("Moved?: keep the pin quiets it; move the pin re-pins at GPS", async () => 
   const moved = await op.query(api.receivers.get, { receiverId: a });
   expect(moved?.receiver.config.position).toEqual({ mode: "pinned", lat: here.lat, lng: here.lng });
 });
+
+test("a pinned Receiver removed and re-paired is back on the phones' fleet map", async () => {
+  const t = makeTest();
+  const { op, ids, beat } = await fleet(t);
+  const [a] = ids;
+  const r = (await op.query(api.receivers.list, {})).find((x) => x._id === a);
+  if (!r) throw new Error("missing");
+  await op.mutation(api.receivers.pushConfig, {
+    changes: [
+      {
+        receiverId: a,
+        expectedV: r.configV,
+        values: { ...r.config, position: { mode: "pinned", lat: 12.98, lng: 77.6 } },
+      },
+    ],
+  });
+  const pinned = async () =>
+    (await t.run((ctx) => ctx.db.query("fieldFeed").first()))?.fleet
+      .filter((f) => f.pinned)
+      .map((f) => [f.name, f.lat, f.lng]);
+  expect(await pinned()).toEqual([["A", 12.98, 77.6]]);
+
+  await op.mutation(api.receivers.remove, { receiverId: a });
+  expect(await pinned()).toEqual([]);
+  const { code } = await op.mutation(api.receivers.repair, { receiverId: a });
+  await t.action(api.receiverAuth.pair, { code });
+  await beat(a, { appliedConfigV: 2 });
+  expect(await pinned()).toEqual([["A", 12.98, 77.6]]);
+});

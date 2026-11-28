@@ -4,7 +4,7 @@ import { useMutation, useQuery } from "convex/react";
 import { Bell } from "lucide-react";
 import { api } from "@/convex/_generated/api";
 import type { Doc } from "@/convex/_generated/dataModel";
-import { relative, useNow } from "../lib/time";
+import { ago, useNow } from "../lib/time";
 import { Button } from "./ui/button";
 import { toast } from "./ui/toast";
 
@@ -48,12 +48,12 @@ export function AlertRow({ alert, now }: { alert: Doc<"alerts">; now: number }) 
         </div>
         <div className="text-xs text-muted">
           {alert.count > 1 && <span className="num">×{alert.count} · </span>}
-          first {relative(alert.firstAt, now)}
-          {alert.count > 1 && <> · last {relative(alert.lastAt, now)}</>}
+          first {ago(alert.firstAt, now)}
+          {alert.count > 1 && <> · last {ago(alert.lastAt, now)}</>}
           {alert.state === "acknowledged" && alert.ackAt && (
             <>
               {" "}
-              · acknowledged by {alert.ackBy} {relative(alert.ackAt, now)}
+              · acknowledged by {alert.ackBy} {ago(alert.ackAt, now)}
             </>
           )}
           {alert.kind === "condition" && alert.state === "open" && <> · clears by itself</>}

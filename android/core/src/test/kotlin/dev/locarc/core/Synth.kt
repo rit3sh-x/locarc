@@ -27,12 +27,10 @@ class Synth(
     var noiseRms = 2.0
     var dc = Pair(-0.4, 1.4)
 
-    /** The tune sequence of one pass, as INIT_SWEEP's interleaved mode produces it. */
+    /** The tune sequence of one pass, as INIT_SWEEP's interleaved mode produces it from the driver's ranges. */
     fun tunes(plan: SweepPlan): List<Long> =
-        plan.segments.flatMap { s ->
-            generateSequence(
-                s.startHz,
-            ) { it + SweepPlan.TUNE_HZ }.takeWhile { it < s.endHz }.flatMap { listOf(it, it + 5_000_000) }.toList()
+        plan.sweepRanges().flatMap { (lo, end) ->
+            (lo * 1_000_000L until end * 1_000_000L step SweepPlan.TUNE_HZ).flatMap { listOf(it, it + 5_000_000) }
         }
 
     /** One 16 KiB block at sweep frequency [f] (tuned to f + 7.5 MHz). */

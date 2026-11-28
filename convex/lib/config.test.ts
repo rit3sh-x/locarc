@@ -5,6 +5,8 @@ import {
   orgConfigDiff,
   receiverConfigDefaults,
   SWEEP_PRESETS,
+  sliceOf,
+  slices,
   startsNewRun,
   validateOrgConfig,
 } from "./config";
@@ -38,6 +40,21 @@ describe("validation", () => {
       null,
     ],
   ])("%s", (_, c, code) => expect<string | null>(validateOrgConfig(c)?.code ?? null).toBe(code));
+});
+
+test("slices follow the phone, which reads segment edges as whole Hz", () => {
+  // 2064.213 typed into a MHz field: 2064213000.0000002 Hz, a sliver past the fifth slice.
+  const plan = {
+    segments: [
+      { startHz: 2039.213 * 1e6, endHz: 2064.213 * 1e6 },
+      { startHz: 2400e6, endHz: 2410e6 },
+    ],
+  };
+  expect(plan.segments[0]?.endHz).not.toBe(2064213000);
+  expect(slices(plan)).toHaveLength(7);
+  expect(slices(plan)[4]).toEqual({ startHz: 2059213000, endHz: 2064213000 });
+  expect(sliceOf(plan, 2402.5e6)).toBe(5);
+  expect(sliceOf(plan, 2064213000)).toBe(-1);
 });
 
 test("defaults: bug bands every 15 min; LNA 32, VGA 20, amp off", () => {

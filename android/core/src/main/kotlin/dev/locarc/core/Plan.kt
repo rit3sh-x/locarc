@@ -67,21 +67,50 @@ data class SweepPlan(
         error("index $index outside the plan")
     }
 
+    /**
+     * The ranges INIT_SWEEP is given, in whole MHz, [start, end): each a multiple of the 20 MHz
+     * step, so a range runs on past its segment's end. Segments closer than that are swept as one
+     * range (as two, the first would cover the second's Channels again every pass), and libhackrf
+     * takes at most [max] ranges: beyond that the closest neighbours are joined.
+     */
+    fun sweepRanges(max: Int = MAX_RANGES): List<Pair<Int, Int>> {
+        val step = (TUNE_HZ / 1_000_000).toInt()
+        val r = segments.map { (it.startHz / 1_000_000).toInt() to ceil(it.endHz / 1e6).toInt() }.sortedBy { it.first }.toMutableList()
+
+        fun end(i: Int) = r[i].first + maxOf(1, ceil((r[i].second - r[i].first).toDouble() / step).toInt()) * step
+        while (true) {
+            val overrun = (0 until r.size - 1).firstOrNull { r[it + 1].first < end(it) }
+            val i = overrun ?: if (r.size > max) (0 until r.size - 1).minBy { r[it + 1].first - r[it].second } else break
+            r[i] = r[i].first to maxOf(r[i].second, r[i + 1].second)
+            r.removeAt(i + 1)
+        }
+        return r.indices.map { r[it].first to end(it) }
+    }
+
     fun tuneCount(): Int = segments.sumOf { maxOf(1, ceil((it.endHz - it.startHz).toDouble() / TUNE_HZ).toInt()) }
 
     /** One pass over every segment, as measured (about 0.15 s for the bug bands). */
     fun passMs(): Double = tuneCount() * TUNE_MS
 
-    /** Within ±2 Channels of a 20 MHz multiple: the HackRF's own clock spurs. */
-    fun isSpur(ch: Long): Boolean {
-        val f = ch * rasterHz
-        val nearest = Math.round(f.toDouble() / SPUR_EVERY_HZ) * SPUR_EVERY_HZ
-        return abs(f - nearest) <= SPUR_MASK_CHANNELS * rasterHz
+    /**
+     * Within ±2 Channels of a 20 MHz multiple: the HackRF's own clock spurs. They sit on the
+     * multiples as the HackRF tunes them, so a [ppm] correction moves them with every other Channel.
+     */
+    fun isSpur(
+        ch: Long,
+        ppm: Double = 0.0,
+    ): Boolean {
+        val f = ch * rasterHz / (1 - ppm * 1e-6)
+        val nearest = Math.round(f / SPUR_EVERY_HZ) * SPUR_EVERY_HZ
+        // A moved spur falls between two Channel centres: every Channel that reaches as near to it
+        // as those ±2 do uncorrected, which is one more.
+        return abs(f - nearest) < (SPUR_MASK_CHANNELS + 1) * rasterHz
     }
 
     companion object {
         const val SLICE_HZ = 5_000_000L
         const val TUNE_HZ = 20_000_000L
+        const val MAX_RANGES = 10
         const val TUNE_MS = 2.7
         const val SPUR_EVERY_HZ = 20_000_000L
         const val SPUR_MASK_CHANNELS = 2

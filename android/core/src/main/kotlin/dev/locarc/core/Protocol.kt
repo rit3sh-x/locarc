@@ -15,10 +15,13 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.util.Base64
 
-// The sync contract with convex/sync.ts, in Convex's JSON format: numbers are floats,
-// bytes are {"$bytes": base64}. Pinned by wire/sync-request.json and wire/sync-reply.json.
+// The sync contract with convex/sync.ts, in Convex's JSON format: numbers are floats. Bytes go
+// up as {"$bytes": base64}, but the HTTP API's `json` format returns them as a plain base64
+// string. Pinned by wire/sync-request.json and wire/sync-reply.json.
 
 data class PositionFix(
     val lat: Double,
@@ -139,12 +142,8 @@ data class SyncReply(
 object ConvexJson {
     fun bytes(b: ByteArray): JsonObject = buildJsonObject { put("\$bytes", Base64.getEncoder().encodeToString(b)) }
 
-    fun bytesOf(e: JsonElement): ByteArray =
-        Base64.getDecoder().decode(
-            e.jsonObject
-                .getValue("\$bytes")
-                .jsonPrimitive.content,
-        )
+    /** A plain base64 string (HTTP API replies) or {"$bytes": base64} (requests and the outbox). */
+    fun bytesOf(e: JsonElement): ByteArray = Base64.getDecoder().decode(((e as? JsonObject)?.get("\$bytes") ?: e).jsonPrimitive.content)
 
     fun num(x: Number?): JsonElement = if (x == null) JsonNull else JsonPrimitive(x.toDouble())
 
@@ -437,10 +436,22 @@ internal fun JsonObject.obj(key: String): JsonObject? = (this[key] as? JsonObjec
 
 internal fun JsonObject.s(key: String): String? = (this[key] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
 
-internal fun JsonObject.d(key: String): Double? = (this[key] as? JsonPrimitive)?.takeIf { !it.isString }?.doubleOrNull
+/** A number. Convex writes −0, NaN and the infinities as {"$float": base64 of the 8 little-endian bytes}. */
+internal fun JsonObject.d(key: String): Double? =
+    when (val e = this[key]) {
+        is JsonPrimitive -> e.takeIf { !it.isString }?.doubleOrNull
+        is JsonObject ->
+            runCatching {
+                ByteBuffer
+                    .wrap(Base64.getDecoder().decode(e.s("\$float")))
+                    .order(ByteOrder.LITTLE_ENDIAN)
+                    .double
+            }.getOrNull()
+        else -> null
+    }
 
-internal fun JsonObject.l(key: String): Long? = d(key)?.let { Math.round(it) }
+internal fun JsonObject.l(key: String): Long? = d(key)?.takeIf { it.isFinite() }?.let { Math.round(it) }
 
-internal fun JsonObject.i(key: String): Int? = d(key)?.let { Math.round(it).toInt() }
+internal fun JsonObject.i(key: String): Int? = l(key)?.toInt()
 
 internal fun JsonObject.b(key: String): Boolean? = (this[key] as? JsonPrimitive)?.booleanOrNull

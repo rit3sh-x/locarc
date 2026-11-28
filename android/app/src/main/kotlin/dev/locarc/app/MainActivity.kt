@@ -1,6 +1,7 @@
 package dev.locarc.app
 
 import android.Manifest
+import android.app.Activity
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -54,7 +55,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -71,10 +72,8 @@ import androidx.compose.ui.unit.dp
 import com.google.mlkit.vision.barcode.common.Barcode
 import com.google.mlkit.vision.codescanner.GmsBarcodeScannerOptions
 import com.google.mlkit.vision.codescanner.GmsBarcodeScanning
-import dev.locarc.core.ConvexCallException
 import dev.locarc.core.ReceiverState
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
 import kotlin.math.max
 
 class MainActivity : ComponentActivity() {
@@ -98,14 +97,24 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         graph.conditions.push()
+        graph.updater.onScreen(this)
     }
 
-    /** A HackRF attach that arrives with access already granted proves "Always open Locarc". */
+    override fun onPause() {
+        graph.updater.onScreen(null)
+        super.onPause()
+    }
+
+    /**
+     * The HackRF's attach intent. Access is granted by then whether Android opened Locarc by itself
+     * or someone tapped OK on its dialog, so only one that comes too fast for a tap proves
+     * "Always open Locarc".
+     */
     private fun handleUsb(intent: Intent?) {
         if (intent?.action != UsbManager.ACTION_USB_DEVICE_ATTACHED) return
         val usb = getSystemService(UsbManager::class.java)
         val device = usb.deviceList.values.firstOrNull { it.vendorId == UsbHackRf.VID && it.productId == UsbHackRf.PID } ?: return
-        if (usb.hasPermission(device)) graph.conditions.usbAlwaysOpenSeen()
+        if (usb.hasPermission(device) && graph.usbOpenedUnasked()) graph.conditions.usbAlwaysOpenSeen()
         graph.engine.value?.onAttached()
         ScanService.start(this)
     }
@@ -115,12 +124,14 @@ class MainActivity : ComponentActivity() {
 private fun App() {
     val context = LocalContext.current
     val engine by context.graph.engine.collectAsState()
-    var setupDone by remember { mutableStateOf(false) }
     val e = engine
     if (e == null) {
         PairingScreen()
         return
     }
+    val conditions = context.graph.conditions
+    // Once per pairing and until Continue: the first sync, a second in, must not take the screen away.
+    var setupDone by remember(e) { mutableStateOf(conditions.setupSeen) }
     val askLocation = rememberLocationAsk { context.graph.conditions.push() }
     LaunchedEffect(Unit) {
         if (!locationAsked) {
@@ -129,13 +140,13 @@ private fun App() {
         }
     }
     val state by e.state.collectAsState()
-    if (!setupDone &&
-        context.graph.conditions
-            .setupGaps()
-            .isNotEmpty() &&
-        state.lastSyncAt == null
-    ) {
-        SetupScreen(onDone = { setupDone = true })
+    if (!setupDone && conditions.setupGaps().isNotEmpty()) {
+        SetupScreen(
+            onDone = {
+                conditions.setupSeen = true
+                setupDone = true
+            },
+        )
         return
     }
     var tab by remember { mutableIntStateOf(0) }
@@ -158,7 +169,11 @@ private fun App() {
         },
     ) { padding ->
         Column(Modifier.padding(padding)) {
-            if (tab == 0) StatusScreen(state, context.graph.receiverName ?: "Receiver") else MapScreen(state)
+            if (tab == 0) {
+                StatusScreen(state, context.graph.receiverName ?: "Receiver", clock = { e.clock.now() })
+            } else {
+                MapScreen(state)
+            }
         }
     }
 }
@@ -166,19 +181,32 @@ private fun App() {
 /** Location is asked for by itself once per app start, as soon as the phone is paired. */
 private var locationAsked = false
 
-/** Precise location, then "Allow all the time": a dialog on Android 10, the app's location page after. */
+/**
+ * Precise location, then "Allow all the time": a dialog on Android 10, the app's location page after.
+ * [onSilentRefusal]: Android answered "denied" for precise location without showing its dialog.
+ */
 @Composable
-private fun rememberLocationAsk(onResult: () -> Unit): () -> Unit {
+private fun rememberLocationAsk(
+    onSilentRefusal: () -> Unit = {},
+    onResult: () -> Unit,
+): () -> Unit {
     val context = LocalContext.current
+    val fine = Manifest.permission.ACCESS_FINE_LOCATION
+    var explained by rememberSaveable { mutableStateOf(false) }
     val background = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { onResult() }
     val foreground =
         rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
             onResult()
-            if (it[Manifest.permission.ACCESS_FINE_LOCATION] == true) background.launch(Manifest.permission.ACCESS_BACKGROUND_LOCATION)
+            if (it[fine] == true) {
+                background.launch(Manifest.permission.ACCESS_BACKGROUND_LOCATION)
+            } else if (!explained && !context.explains(fine)) {
+                onSilentRefusal()
+            }
         }
     return {
-        if (!context.granted(Manifest.permission.ACCESS_FINE_LOCATION)) {
-            foreground.launch(arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION))
+        if (!context.granted(fine)) {
+            explained = context.explains(fine)
+            foreground.launch(arrayOf(fine, Manifest.permission.ACCESS_COARSE_LOCATION))
         } else if (!context.granted(Manifest.permission.ACCESS_BACKGROUND_LOCATION)) {
             background.launch(Manifest.permission.ACCESS_BACKGROUND_LOCATION)
         }
@@ -187,37 +215,30 @@ private fun rememberLocationAsk(onResult: () -> Unit): () -> Unit {
 
 private fun Context.granted(p: String) = checkSelfPermission(p) == PackageManager.PERMISSION_GRANTED
 
+/**
+ * Whether Android would explain [p] before asking again: only between a first refusal and a second.
+ * After two it stops showing its dialog and answers "denied" itself, with this false before and after.
+ */
+private fun Context.explains(p: String) = (this as? Activity)?.shouldShowRequestPermissionRationale(p) == true
+
+private fun Context.openAppSettings() =
+    startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
+
+private fun Context.openNotificationSettings() =
+    startActivity(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, packageName))
+
 // Pairing
 
 @Composable
 internal fun PairingScreen() {
     val context = LocalContext.current
-    val scope = rememberCoroutineScope()
+    // Pairing runs in the graph and is only watched here: a rotation recreates this screen mid-request.
+    val graph = context.graph
+    val progress by graph.pairingProgress.collectAsState()
     var deployment by remember { mutableStateOf(BuildConfig.DEPLOYMENT_URL) }
     var code by remember { mutableStateOf("") }
-    var error by remember { mutableStateOf<String?>(null) }
-    var busy by remember { mutableStateOf(false) }
-
-    fun pair(
-        url: String,
-        c: String,
-    ) {
-        busy = true
-        error = null
-        scope.launch {
-            try {
-                context.graph.pair(url, c)
-                ScanService.start(context)
-            } catch (e: ConvexCallException) {
-                error =
-                    if (e.code == "CODE_INVALID") "That code is wrong, used or expired. Generate a new one on the website." else e.message
-            } catch (e: Exception) {
-                error = "Couldn't reach Locarc: ${e.message}"
-            } finally {
-                busy = false
-            }
-        }
-    }
+    val busy = progress.busy
+    val error = progress.error
     val canPair = !busy && code.length >= 8 && deployment.isNotEmpty()
 
     Column(
@@ -237,12 +258,18 @@ internal fun PairingScreen() {
             enabled = !busy,
             onClick = {
                 val options = GmsBarcodeScannerOptions.Builder().setBarcodeFormats(Barcode.FORMAT_QR_CODE).build()
-                GmsBarcodeScanning.getClient(context, options).startScan().addOnSuccessListener { b ->
-                    val uri = Uri.parse(b.rawValue ?: "")
-                    val url = uri.getQueryParameter("deployment")
-                    val c = uri.getQueryParameter("code")
-                    if (uri.scheme == "locarc" && url != null && c != null) pair(url, c) else error = "That isn't a Locarc pairing QR."
-                }
+                GmsBarcodeScanning
+                    .getClient(context, options)
+                    .startScan()
+                    .addOnSuccessListener { b ->
+                        val uri = Uri.parse(b.rawValue ?: "")
+                        // Any QR can be held up to it: a Wi-Fi or mailto: code is an opaque URI, and asking
+                        // one for a query parameter throws.
+                        val ours = uri.isHierarchical && uri.scheme == "locarc"
+                        val url = if (ours) uri.getQueryParameter("deployment") else null
+                        val c = if (ours) uri.getQueryParameter("code") else null
+                        if (url != null && c != null) graph.startPairing(url, c) else graph.pairingFailed("That isn't a Locarc pairing QR.")
+                    }.addOnFailureListener { graph.pairingFailed("Couldn't open the QR scanner: ${it.message}") }
             },
             modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
         ) {
@@ -274,12 +301,12 @@ internal fun PairingScreen() {
                     keyboardType = KeyboardType.Ascii,
                     imeAction = ImeAction.Go,
                 ),
-            keyboardActions = KeyboardActions(onGo = { if (canPair) pair(deployment, code) }),
+            keyboardActions = KeyboardActions(onGo = { if (canPair) graph.startPairing(deployment, code) }),
             modifier = Modifier.fillMaxWidth(),
         )
         OutlinedButton(
             enabled = canPair,
-            onClick = { pair(deployment, code) },
+            onClick = { graph.startPairing(deployment, code) },
             modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
         ) {
             Text(if (busy) "Pairing…" else "Pair")
@@ -320,12 +347,14 @@ internal fun SetupScreen(
 private fun SetupGaps(onlyMissing: Boolean = false) {
     val context = LocalContext.current
     var gaps by remember { mutableStateOf(context.graph.conditions.setupGaps()) }
+    var explained by rememberSaveable { mutableStateOf(false) }
     val permission =
-        rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
-            gaps =
-                context.graph.conditions.setupGaps()
+        rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { allowed ->
+            gaps = context.graph.conditions.setupGaps()
+            // Refused without Android showing its dialog: only the settings page grants it now.
+            if (!allowed && !explained && !context.explains(Manifest.permission.POST_NOTIFICATIONS)) context.openNotificationSettings()
         }
-    val askLocation = rememberLocationAsk { gaps = context.graph.conditions.setupGaps() }
+    val askLocation = rememberLocationAsk(onSilentRefusal = { context.openAppSettings() }) { gaps = context.graph.conditions.setupGaps() }
     LaunchedEffect(Unit) {
         while (true) {
             delay(2_000)
@@ -339,9 +368,7 @@ private fun SetupGaps(onlyMissing: Boolean = false) {
                 if (!context.granted(Manifest.permission.ACCESS_FINE_LOCATION)) {
                     askLocation()
                 } else {
-                    context.startActivity(
-                        Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}")),
-                    )
+                    context.openAppSettings()
                 }
             "batteryRestrictions" ->
                 context.startActivity(
@@ -352,13 +379,10 @@ private fun SetupGaps(onlyMissing: Boolean = false) {
                 )
             "notifications" ->
                 if (Build.VERSION.SDK_INT >= 33) {
+                    explained = context.explains(Manifest.permission.POST_NOTIFICATIONS)
                     permission.launch(Manifest.permission.POST_NOTIFICATIONS)
                 } else {
-                    context.startActivity(
-                        Intent(
-                            Settings.ACTION_APP_NOTIFICATION_SETTINGS,
-                        ).putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName),
-                    )
+                    context.openNotificationSettings()
                 }
             "autostart" -> {
                 runCatching {
@@ -388,7 +412,7 @@ private val SETUP_ITEMS =
         Triple(
             "usbAlwaysOpen",
             "\"Always open Locarc\" for the HackRF",
-            "Plug the HackRF in and tick \"Always open Locarc\": replugs then need no one.",
+            "Plug the HackRF in, tick \"Always open Locarc\", then replug it once: it must open with no one there.",
         ),
         Triple("notifications", "Notifications", "The ongoing notification shows state and problems."),
         Triple("autostart", "Autostart (Xiaomi)", "MIUI blocks restarts unless Autostart is on for Locarc."),
@@ -432,17 +456,19 @@ private fun ReceiverState.tone() =
         else -> Tone.Crit
     }
 
+/** [clock] is the engine's corrected clock: Scan boundaries are on it, not on the phone's own. */
 @Composable
 internal fun StatusScreen(
     s: ReceiverState,
     name: String,
+    clock: () -> Long = System::currentTimeMillis,
     setup: @Composable () -> Unit = { SetupGaps(onlyMissing = true) },
 ) {
-    var now by remember { mutableStateOf(System.currentTimeMillis()) }
+    var now by remember { mutableStateOf(clock()) }
     LaunchedEffect(Unit) {
         while (true) {
             delay(1_000)
-            now = System.currentTimeMillis()
+            now = clock()
         }
     }
     val tone = s.tone()
@@ -471,7 +497,14 @@ internal fun StatusScreen(
         Spacer(Modifier.height(16.dp))
         val run = s.run
         Fact("Run", run?.let { "Run ${it.number} · every ${it.periodMs / 1000} s" } ?: "not scanning")
-        s.nextBoundary?.let { Fact("Scan", "${(s.scanK ?: 0) + 1} · next in ${countdown(max(0, it + (run?.periodMs ?: 0) - now))}") }
+        val boundary = s.nextBoundary
+        if (run != null && boundary != null) {
+            // Until its boundary the engine waits for Scan k, inside the one before; from then on it is in Scan k.
+            val waiting = boundary > now
+            val number = ((s.scanK ?: 0) + if (waiting) 0 else 1).coerceAtLeast(1)
+            val next = if (waiting) boundary else boundary + run.periodMs
+            Fact("Scan", "$number · next in ${countdown(max(0, next - now))}")
+        }
         Fact("Window", if (s.window.mode == "full") "full" else "short · ${s.window.reason}")
         Spacer(Modifier.height(16.dp))
         Fact("HackRF", s.hackrf + (s.device?.let { " · firmware ${it.firmware}" } ?: ""))

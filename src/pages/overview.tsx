@@ -15,7 +15,7 @@ import { channelColours, coords, metres, mhz } from "../lib/channels";
 import { circle, occupancyText, spanText, useBoard } from "../lib/emitters";
 import { type FleetRow, useFleet } from "../lib/fleet";
 import { coverageHull, receiverMarkers } from "../lib/mapData";
-import { clock, relative, useNow } from "../lib/time";
+import { ago, clock, useNow } from "../lib/time";
 
 const MapCanvas = lazy(() => import("../components/map/map-canvas"));
 
@@ -164,7 +164,7 @@ function FleetTable({ fleet, now }: { fleet: FleetRow[]; now: number }) {
                   </td>
                   <td className="num px-3 py-2">{status?.appVersion ?? "—"}</td>
                   <td className="px-3 py-2 whitespace-nowrap text-muted">
-                    {status?.lastSeenAt ? relative(status.lastSeenAt, now) : "never"}
+                    {status?.lastSeenAt ? ago(status.lastSeenAt, now) : "never"}
                   </td>
                 </tr>
               );
@@ -255,7 +255,7 @@ function EmittersNow({ now, fleet }: { now: number; fleet: FleetRow[] }) {
           </div>
         )}
         <p className="px-3 py-1 text-xs text-muted">
-          {board.at !== null ? `Updated ${relative(board.at, now)}` : ""}
+          {board.at !== null ? `Updated ${ago(board.at, now)}` : ""}
         </p>
       </section>
       <div className="h-72 overflow-hidden rounded-lg border border-line bg-surface-2 lg:h-auto lg:min-h-72">

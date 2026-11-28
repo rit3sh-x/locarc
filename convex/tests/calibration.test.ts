@@ -122,6 +122,8 @@ test("after 60 s the session reviews with the missing marked; frequency-only pro
   await advance(t, 60_000);
   const review = await op.query(api.calibration.active, {});
   expect(review).toMatchObject({ state: "review", missing: [b] });
+  // B never saw its command: it must not measure for this session when it comes back.
+  expect((await asReceiver(t, b).query(api.control.mine, {}))?.commands).toEqual([]);
   await op.mutation(api.calibration.cancel, { session });
 
   const solo = await op.mutation(api.calibration.frequencyOnly, { receiverId: b });

@@ -145,6 +145,146 @@ class DspTest {
         assertTrue(r.payload.emitters.any { it.clippedFix })
     }
 
+    private fun windowOf(
+        plan: SweepPlan,
+        tone: Double,
+        ms: Long = 3_000,
+    ): WindowResult {
+        val p = SweepProcessor(plan)
+        p.startWindow(tuning, ms)
+        Synth().run(p, plan, listOf(Tone(tone, 10.0)), 0, ms)
+        return p.finish()
+    }
+
+    private fun segments(vararg mhz: Pair<Long, Long>) = SweepPlan(mhz.map { Segment(it.first * 1_000_000, it.second * 1_000_000) }, 12_500)
+
+    /** The Emitter of [windowOf]'s one tone: on its Channel, with the Fix power of 10 counts at LNA 32 + VGA 30. */
+    private fun WindowResult.heard(tone: Double): EmitterRecord {
+        val e = payload.emitters.single()
+        assertEquals(ch(tone), e.strongestCh)
+        val power = assertNotNull(e.fixPowerDbm)
+        assertTrue(abs(power - (-22.1 - 62)) < 3, "power $power")
+        return e
+    }
+
+    @Test
+    fun `a segment narrower than a 5 MHz slice is measured`() {
+        // The sweep's 5 MHz half 433–438 MHz holds the whole segment, off its centre.
+        val r = windowOf(segments(433L to 435L), 434.0125e6)
+        r.heard(434.0125e6)
+        assertTrue(
+            r.payload.slices
+                .single()
+                .floorDbm > SweepProcessor.NO_FLOOR_DBM,
+        )
+    }
+
+    @Test
+    fun `the short last slice of a segment is measured, next to another segment too`() {
+        for (plan in listOf(segments(863L to 870L), segments(863L to 870L, 870L to 876L))) {
+            val r = windowOf(plan, 869.0125e6)
+            r.heard(869.0125e6)
+            assertTrue(r.payload.slices[1].floorDbm > SweepProcessor.NO_FLOOR_DBM, "${plan.segments}")
+        }
+    }
+
+    @Test
+    fun `segments closer than the 20 MHz sweep step are measured once a pass`() {
+        // Swept as two ranges, the first would run on over the second: its Channels twice a pass.
+        for ((plan, tone) in listOf(
+            segments(430L to 440L, 445L to 460L) to 447.0125e6,
+            segments(100L to 122L, 123L to 130L) to 126.0125e6,
+        )) {
+            val r = windowOf(plan, tone)
+            assertEquals(20, r.passes, "${plan.segments}")
+            assertEquals(r.passes, r.heard(tone).passesOn, "${plan.segments}")
+        }
+    }
+
+    @Test
+    fun `the clock spurs are masked where a ppm correction moves them`() {
+        // On an exact 20 MHz multiple as the HackRF sees it; 8 ppm at 5.8 GHz moves it 46 kHz, 4 Channels.
+        val plan = segments(5790L to 5810L)
+        val p = SweepProcessor(plan)
+        p.startWindow(tuning.copy(ppm = 8.0), 3_000)
+        Synth().run(p, plan, listOf(Tone(5800e6, 6.0)), 0, 3_000)
+        assertEquals(emptyList(), p.finish().payload.emitters)
+    }
+
+    @Test
+    fun `a spur under a wide Emitter adds nothing to it`() {
+        // A 1 MHz signal on 2480 MHz, heard only after the Fix window, across the HackRF's steady spur there.
+        val plan = segments(2470L to 2490L)
+        val p = SweepProcessor(plan)
+        p.startWindow(tuning, 10_000)
+        val scene = listOf(Tone(2480e6, 6.0), Tone(2480e6, 6.0, bandwidthHz = 1_000_000.0, on = { it >= 12_000 }))
+        Synth().run(p, plan, scene, 0, 20_000)
+        val r = p.finish()
+        val e = r.payload.emitters.single()
+        assertNull(e.fixPowerDbm, "a Fix power from the spur")
+        assertTrue(e.passesOn in 40..60, "passes on ${e.passesOn} of ${r.passes}")
+        assertTrue(abs(e.strongestCh - ch(2480e6)) > 2, "named at the spur")
+    }
+
+    @Test
+    fun `a transmitter across a 20 MHz multiple is one Emitter`() {
+        // An FM station on 100.0 MHz: the mask takes the 5 Channels in its middle, which is not a gap.
+        val plan = segments(88L to 108L)
+        val p = SweepProcessor(plan)
+        p.startWindow(tuning, 3_000)
+        Synth().run(p, plan, listOf(Tone(100.0e6, 6.0, bandwidthHz = 180_000.0)), 0, 3_000)
+        val emitters = p.finish().payload.emitters
+        val e = emitters.singleOrNull()
+        assertNotNull(e, "$emitters")
+        assertTrue(e.widthCh in 13..21, "width ${e.widthCh}")
+        assertTrue(ch(100.0e6) in e.firstCh until e.firstCh + e.widthCh)
+    }
+
+    @Test
+    fun `a window after a ppm change measures like a fresh processor`() {
+        // The correction moves which bins make up a Channel; carriers near the detection bar tell.
+        val carriers = List(60) { Tone(401e6 + it * 301_300.0, 0.22 + 0.02 * (it % 8)) }
+        val corrected = tuning.copy(ppm = 30.0)
+        val reused = SweepProcessor(plan)
+        reused.startWindow(tuning, 10_000)
+        Synth(seed = 3).run(reused, plan, emptyList(), 0, 300)
+        reused.finish()
+        reused.startWindow(corrected, 10_000)
+        Synth(seed = 5).run(reused, plan, carriers, 0, 3_000)
+        val fresh = SweepProcessor(plan)
+        fresh.startWindow(corrected, 10_000)
+        Synth(seed = 5).run(fresh, plan, carriers, 0, 3_000)
+        assertEquals(fresh.finish().payload.emitters, reused.finish().payload.emitters)
+    }
+
+    @Test
+    fun `Occupancy survives more passes than the Reading's 16-bit count holds`() {
+        // A one-step plan in a 15-minute window: about 332,000 passes, and passesOn travels as a u16.
+        fun emitter(
+            ch: Long,
+            on: Int,
+        ) = EmitterRecord(ch, 1, ch, -84.0, -82.0, on, false, false)
+        val emitters = listOf(emitter(1, 332_000), emitter(2, 166_000), emitter(3, 1))
+        val heard = WindowResult(ReadingPayload(emptyList(), emitters), 332_000, 3_700)
+        val r = heard.fitted()
+        val sent = ReadingCodec.decode(ReadingCodec.encode(r.payload)).emitters.map { it.passesOn.toDouble() / r.passes }
+        assertEquals(1.0, sent[0])
+        assertEquals(0.5, sent[1], 1e-4)
+        assertTrue(sent[2] > 0, "heard once is still heard")
+        assertTrue(r.fixPasses in 1..r.passes)
+        // Windows that fit are left as they were.
+        val short = heard.copy(passes = 6_000, fixPasses = 67)
+        assertEquals(short, short.fitted())
+    }
+
+    @Test
+    fun `a carrier meter fed constant samples has no result`() {
+        // What a stalled HackRF streams; its power would be −Infinity and its offset NaN.
+        val m = CarrierMeter(433.92e6)
+        m.samples(ByteArray(2 * 65_536) { 5 }, 0, 65_536)
+        assertNull(m.result(52.0))
+    }
+
     @Test
     fun `unusable blocks are faults`() {
         val p = SweepProcessor(plan)

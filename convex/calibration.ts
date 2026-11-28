@@ -95,8 +95,23 @@ export const frequencyOnly = mutation({
   },
 });
 
+/** A session that is over leaves no command behind for a phone that was out of contact. */
+async function dropCommands(ctx: MutationCtx, s: Doc<"calibrationSessions">) {
+  for (const id of s.participants) {
+    const control = await ctx.db
+      .query("receiverControl")
+      .withIndex("by_receiver", (q) => q.eq("receiver", id))
+      .unique();
+    if (control?.commands.some((c) => c.session === s._id))
+      await ctx.db.patch("receiverControl", control._id, {
+        commands: control.commands.filter((c) => c.session !== s._id),
+      });
+  }
+}
+
 async function toReview(ctx: MutationCtx, s: Doc<"calibrationSessions">) {
   const measured = new Set(s.measurements.map((m) => m.receiver));
+  await dropCommands(ctx, s);
   await ctx.db.patch("calibrationSessions", s._id, {
     state: "review",
     missing: s.participants.filter((p) => !measured.has(p)),
@@ -178,16 +193,7 @@ export const cancel = mutation({
     const s = await ctx.db.get("calibrationSessions", session);
     if (!s || s.state === "applied" || s.state === "cancelled") return null;
     await ctx.db.patch("calibrationSessions", session, { state: "cancelled" });
-    for (const id of s.participants) {
-      const control = await ctx.db
-        .query("receiverControl")
-        .withIndex("by_receiver", (q) => q.eq("receiver", id))
-        .unique();
-      if (control)
-        await ctx.db.patch("receiverControl", control._id, {
-          commands: control.commands.filter((c) => c.session !== session),
-        });
-    }
+    await dropCommands(ctx, s);
     return null;
   },
 });

@@ -120,7 +120,24 @@ data class WindowResult(
     val payload: ReadingPayload,
     val passes: Int,
     val fixPasses: Int,
-)
+) {
+    /**
+     * A Reading carries passesOn as a u16, and a plan of a few tunes passes 65,535 well inside a
+     * 15-minute window. Past that every count is scaled down together, so Occupancy
+     * (passesOn ÷ passes) stays true instead of saturating.
+     */
+    fun fitted(): WindowResult {
+        if (passes <= ReadingCodec.MAX_PASSES) return this
+        val scale = ReadingCodec.MAX_PASSES.toDouble() / passes
+
+        fun fit(n: Int) = if (n == 0) 0 else max(1, Math.round(n * scale).toInt())
+        return WindowResult(
+            payload.copy(emitters = payload.emitters.map { it.copy(passesOn = fit(it.passesOn)) }),
+            ReadingCodec.MAX_PASSES,
+            fit(fixPasses),
+        )
+    }
+}
 
 /** Gains and corrections applied for a window (changes take effect only at a window edge). */
 data class Tuning(
@@ -158,9 +175,12 @@ class SweepProcessor(
     private val channels = plan.channelCount
     private val sliceCount = plan.slices.size
     private val sliceOfChannel = IntArray(channels) { plan.sliceOf((plan.channelAt(it) * raster).toDouble()) }
+    private val sliceStart = LongArray(sliceCount) { plan.slices[it].startHz }
+    private val sliceEnd = LongArray(sliceCount) { plan.slices[it].endHz }
 
     // Per Channel, over the window.
     private val fixSum = FloatArray(channels)
+    private val fixLooks = IntArray(channels)
     private val maxPow = FloatArray(channels)
     private val maxSnr = FloatArray(channels)
     private val onCount = IntArray(channels)
@@ -169,6 +189,9 @@ class SweepProcessor(
     // Per slice, over the window.
     private val floorSum = DoubleArray(sliceCount)
     private val fixBlocks = IntArray(sliceCount)
+    private val laterBlocks = IntArray(sliceCount)
+    private val clipFixBlocks = IntArray(sliceCount)
+    private val clipLaterBlocks = IntArray(sliceCount)
     private val clippedFix = BooleanArray(sliceCount)
     private val clippedLater = BooleanArray(sliceCount)
     private val baseline = DoubleArray(sliceCount)
@@ -191,11 +214,17 @@ class SweepProcessor(
         tuning = t
         this.fixEndAt = fixEndAt
         fixSum.fill(0f)
+        fixLooks.fill(0)
         maxPow.fill(0f)
         maxSnr.fill(0f)
         onCount.fill(0)
+        // Which bins make up a Channel moves with the ppm correction.
+        bins.fill(0)
         floorSum.fill(0.0)
         fixBlocks.fill(0)
+        laterBlocks.fill(0)
+        clipFixBlocks.fill(0)
+        clipLaterBlocks.fill(0)
         clippedFix.fill(false)
         clippedLater.fill(false)
         passes = 0
@@ -252,7 +281,11 @@ class SweepProcessor(
         return null
     }
 
-    /** One 5 MHz half of a block: its slice's floor, then every Channel centred inside it. */
+    /**
+     * One 5 MHz half of a block: its floor, for the slices it reaches, then every Channel centred
+     * inside it. Slices start at their segment's start and the sweep on its own grid, so a half
+     * can hold one slice, parts of several, or only a short segment off its centre.
+     */
     private fun half(
         center: Long,
         lo: Double,
@@ -260,8 +293,9 @@ class SweepProcessor(
         inFix: Boolean,
         clipped: Boolean,
     ) {
-        val slice = plan.sliceOf((lo + hi) / 2)
-        if (slice < 0) return
+        var first = 0
+        while (first < sliceCount && sliceEnd[first] <= lo) first++
+        if (first == sliceCount || sliceStart[first] >= hi) return
         val correction = 1 - tuning.ppm * 1e-6
         // Bins of Channels centred in [lo, hi); a Channel's bins may sit just outside.
         var nBins = 0
@@ -285,16 +319,17 @@ class SweepProcessor(
         }
         if (nBins == 0) return
         val floorBin = percentile(halfBins, nBins, FLOOR_PERCENTILE) * FLOOR_CORRECTION
-        if (inFix) {
-            floorSum[slice] += floorBin
-            fixBlocks[slice]++
-        }
-        if (clipped) {
+        var slice = first
+        while (slice < sliceCount && sliceStart[slice] < hi) {
             if (inFix) {
-                clippedFix[slice] = true
+                floorSum[slice] += floorBin
+                fixBlocks[slice]++
+                if (clipped) clipFixBlocks[slice]++
             } else {
-                clippedLater[slice] = true
+                laterBlocks[slice]++
+                if (clipped) clipLaterBlocks[slice]++
             }
+            slice++
         }
         for (slot in 0 until MAX_HALF_CHANNELS) {
             val nb = chBins[slot]
@@ -304,7 +339,10 @@ class SweepProcessor(
             if (bins[idx].toInt() == 0) bins[idx] = nb.toByte()
             val p = chSum[slot]
             val snr = (p / (floorBin * nb)).toFloat()
-            if (inFix) fixSum[idx] += p
+            if (inFix) {
+                fixSum[idx] += p
+                fixLooks[idx]++
+            }
             if (p > maxPow[idx]) maxPow[idx] = p
             if (snr > maxSnr[idx]) maxSnr[idx] = snr
             if (snr >= ON_RATIO) onCount[idx]++
@@ -317,6 +355,10 @@ class SweepProcessor(
 
         fun dbm(p: Double) = 10 * log10(max(p, 1e-30)) - t.gainDb + t.offsetDb
         val floorBin = DoubleArray(sliceCount) { if (fixBlocks[it] > 0) floorSum[it] / fixBlocks[it] else 0.0 }
+        for (s in 0 until sliceCount) {
+            clippedFix[s] = clipFixBlocks[s] > fixBlocks[s] * CLIPPED_BLOCK_SHARE
+            clippedLater[s] = clipLaterBlocks[s] > laterBlocks[s] * CLIPPED_BLOCK_SHARE
+        }
         val perChannel = raster / binHz
         val slices =
             List(sliceCount) { s ->
@@ -329,13 +371,16 @@ class SweepProcessor(
         val avg = DoubleArray(channels)
         val noise = DoubleArray(channels)
         val detected = BooleanArray(channels)
+        // The HackRF's own spurs: these Channels are neither detected nor measured.
+        val masked = BooleanArray(channels) { plan.isSpur(plan.channelAt(it), t.ppm) }
         for (c in 0 until channels) {
             val s = sliceOfChannel[c]
             if (s < 0) continue
             noise[c] = floorBin[s] * max(1, bins[c].toInt())
-            if (fixBlocks[s] > 0) avg[c] = fixSum[c].toDouble() / fixBlocks[s]
-            val heardAvg = fixBlocks[s] > 0 && noise[c] > 0 && avg[c] >= DETECT_AVG_RATIO * noise[c]
-            detected[c] = (heardAvg || maxSnr[c] >= DETECT_PASS_RATIO) && !plan.isSpur(plan.channelAt(c))
+            // By the Channel's own looks: a slice can be reached by more halves than the Channel is in.
+            if (fixLooks[c] > 0) avg[c] = fixSum[c].toDouble() / fixLooks[c]
+            val heardAvg = fixLooks[c] > 0 && noise[c] > 0 && avg[c] >= DETECT_AVG_RATIO * noise[c]
+            detected[c] = (heardAvg || maxSnr[c] >= DETECT_PASS_RATIO) && !masked[c]
         }
 
         // Runs of detected Channels with consecutive channel numbers, then gap bridging.
@@ -355,7 +400,10 @@ class SweepProcessor(
         for (r in runs) {
             val prev = merged.lastOrNull()
             if (prev != null) {
-                val gap = plan.channelAt(r.first) - plan.channelAt(prev.last) - 1
+                var gap = plan.channelAt(r.first) - plan.channelAt(prev.last) - 1
+                // Masked Channels say nothing either way: they hold no two runs apart. Counted only
+                // where the indices between the runs are the Channels between them (not across segments).
+                if (gap == (r.first - prev.last - 1).toLong()) gap -= (prev.last + 1 until r.first).count { masked[it] }
                 val wider = max(prev.last - prev.first + 1, r.last - r.first + 1)
                 if (gap <= max(BRIDGE_MIN_CHANNELS.toDouble(), wider * BRIDGE_SHARE)) {
                     merged[merged.lastIndex] = prev.first..r.last
@@ -376,6 +424,7 @@ class SweepProcessor(
                 var clipFix = false
                 var clipLater = false
                 for (i in r) {
+                    if (masked[i]) continue
                     fixTotal += avg[i]
                     if (noise[i] > 0 && avg[i] >= DETECT_AVG_RATIO * noise[i]) heardInFix = true
                     peak = max(peak, maxPow[i])
@@ -387,6 +436,7 @@ class SweepProcessor(
                     }
                 }
                 for (i in r) {
+                    if (masked[i]) continue
                     val score = if (heardInFix) avg[i] else maxPow[i].toDouble()
                     if (score > best) {
                         best = score
@@ -410,7 +460,7 @@ class SweepProcessor(
             } else {
                 emitters.sortedByDescending { it.fixPowerDbm ?: it.peakDbm }.take(ReadingCodec.MAX_EMITTERS)
             }
-        return WindowResult(ReadingPayload(slices, kept.sortedBy { it.firstCh }), passes, fixPasses)
+        return WindowResult(ReadingPayload(slices, kept.sortedBy { it.firstCh }), passes, fixPasses).fitted()
     }
 
     companion object {
@@ -422,6 +472,12 @@ class SweepProcessor(
         /** The last 4096 samples of each block: three 50%-overlapping 2048-point segments. */
         const val SAMPLES_USED = 4096
         const val CLIP_SHARE = 0.001
+
+        /**
+         * A slice is clipped when over this share of its blocks clip. A burst now and then barely
+         * moves the window's average power; steady overload does, and is what "gain too high" means.
+         */
+        const val CLIPPED_BLOCK_SHARE = 0.1
         const val DC_ONLY_RMS = 0.3
         const val FLOOR_PERCENTILE = 0.2
 
@@ -500,6 +556,9 @@ class CarrierMeter(
         val c = 10 * log10(sum[peak + 1])
         val shift = 0.5 * (a - c) / (a - 2 * b + c)
         val measured = tunedHz + (peak + shift) * binHz
-        return (10 * log10(p) - gainDb) to (measured - referenceHz)
+        val power = 10 * log10(p) - gainDb
+        val offset = measured - referenceHz
+        // Constant or all-zero samples (a stalled HackRF) hold no carrier: −Infinity and NaN, not a result.
+        return if (power.isFinite() && offset.isFinite()) power to offset else null
     }
 }

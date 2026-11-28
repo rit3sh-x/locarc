@@ -11,6 +11,7 @@ import android.os.BatteryManager
 import android.os.Build
 import android.os.Looper
 import android.os.PowerManager
+import android.os.SystemClock
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import com.google.android.gms.location.LocationCallback
@@ -74,7 +75,7 @@ class PhoneConditions(
         sink?.invoke(Conditions(battery, charging, thermal, setupGaps()))
     }
 
-    /** "Always open Locarc" is only provable: an attach that arrives with access already granted. */
+    /** "Always open Locarc" is only provable: a plug-in that comes with access before anyone could grant it. */
     fun usbAlwaysOpenSeen() {
         prefs.edit().putBoolean("usbAlwaysOpen", true).apply()
         push()
@@ -84,6 +85,11 @@ class PhoneConditions(
         prefs.edit().putBoolean("autostart", true).apply()
         push()
     }
+
+    /** The setup screen is shown once per pairing, until Continue; after that the gaps live on Status. */
+    var setupSeen: Boolean
+        get() = prefs.getBoolean("setupSeen", false)
+        set(seen) = prefs.edit().putBoolean("setupSeen", seen).apply()
 
     fun setupGaps(): List<String> {
         val gaps = mutableListOf<String>()
@@ -126,7 +132,12 @@ class LocationFeed(
         val cb =
             object : LocationCallback() {
                 override fun onLocationResult(r: LocationResult) {
-                    r.lastLocation?.let { onFix(PositionFix(it.latitude, it.longitude, it.accuracy.toDouble(), it.time)) }
+                    r.lastLocation?.let {
+                        // On the phone's own clock, which the engine corrects, by the fix's age: Location.time is
+                        // satellite time from one provider and that same uncorrected clock from another.
+                        val ageMs = (SystemClock.elapsedRealtimeNanos() - it.elapsedRealtimeNanos) / 1_000_000
+                        onFix(PositionFix(it.latitude, it.longitude, it.accuracy.toDouble(), System.currentTimeMillis() - ageMs))
+                    }
                 }
             }
         callback = cb

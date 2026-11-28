@@ -235,4 +235,42 @@ describe("the board", () => {
     expect(out.left).toEqual([{ freqHz: 300 * R, lastLocatedAt: T0 - 2 * 900_000 }]);
     expect(out.store.size).toBe(0);
   });
+
+  test("an Emitter named by a Watchlist frequency off the raster keeps its board item", () => {
+    // 433.9125 MHz was a Channel at 12.5 kHz; at 25 kHz it is the low edge of Channel 17357.
+    const raster = 25_000;
+    const watch = 433.9125e6;
+    let previous: BoardItem[] = [];
+    const scans = [0, 1, 2].map((k) => {
+      const at = T0 + k * 60_000;
+      const { emitters } = buildEmitters({
+        startsAt: at,
+        plan: { ...plan, rasterHz: raster },
+        pathLossN: 3.5,
+        names: {
+          watch: [watch],
+          previous: previous.map((p) => ({ freqHz: p.ch * raster, missed: p.missed })),
+        },
+        readings: [0, 1, 2, 3].map((i) => reading(i, [rec(17357, 1, -60 - 4 * i)])),
+      });
+      const out = nextBoard({
+        at,
+        periodMs: 60_000,
+        emitters,
+        receivers: [],
+        previous,
+        previousAt: k === 0 ? null : at - 60_000,
+        raster,
+      });
+      previous = out.items;
+      return {
+        names: emitters.map((e) => e.freqHz),
+        appeared: [...out.appeared],
+        stored: [...out.store.values()],
+        board: out.items.map((i) => [i.ch, i.missed]),
+      };
+    });
+    const steady = { names: [watch], appeared: [], stored: [], board: [[17357, 0]] };
+    expect(scans).toEqual([{ ...steady, appeared: [watch], stored: ["change"] }, steady, steady]);
+  });
 });

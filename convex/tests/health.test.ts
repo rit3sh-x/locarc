@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, jest, setSystemTime, test } from "bun:test";
 import { healthyHeartbeat } from "@/scripts/sim/heartbeat";
 import { api } from "../_generated/api";
-import type { Id } from "../_generated/dataModel";
+import type { Doc, Id } from "../_generated/dataModel";
 import { raiseAlert } from "../alerts";
 import type { Heartbeat } from "../lib/heartbeat";
 import { asReceiver, makeTest, setUp, type T, testReading } from "./harness.setup";
@@ -101,6 +101,39 @@ describe("health on sync", () => {
     ]);
   });
 
+  test("unsupported HackRF firmware opens the critical alert until it is updated", async () => {
+    const t = makeTest();
+    const { op, ids } = await fleet(t, ["A"]);
+    const [a] = ids as [Id<"receivers">];
+    const old: Partial<Heartbeat> = {
+      hackrf: {
+        state: "needs_attention",
+        serial: null,
+        boardId: 2,
+        firmware: "2014.08.1",
+        ladder: 0,
+        faults: { FIRMWARE_UNSUPPORTED: 1 },
+        detachedSince: null,
+      },
+    };
+    await beat(t, a, old);
+    expect(await status(t, op, "A")).toMatchObject({
+      state: "needs_attention",
+      reasons: [{ code: "firmware" }],
+    });
+    expect(await alerts(op)).toEqual([["needs_attention", "open", "critical"]]);
+    // The phone repeats it on every heartbeat while that HackRF is attached: one event, not many.
+    await beat(t, a, old);
+    await beat(t, a, old);
+    const events = await t.run((ctx) => ctx.db.query("receiverEvents").collect());
+    expect(events.filter((e) => e.kind === "fault").map((e) => e.text)).toEqual([
+      "FIRMWARE_UNSUPPORTED ×1 (ladder L0)",
+    ]);
+    expect(await alerts(op)).toEqual([["needs_attention", "open", "critical"]]);
+    await beat(t, a);
+    expect(await alerts(op)).toEqual([]);
+  });
+
   test("the dead-man timer marks a silent Receiver Offline with a critical alert", async () => {
     const t = makeTest();
     const { op, ids } = await fleet(t, ["A"]);
@@ -163,6 +196,28 @@ describe("health on sync", () => {
     expect((await status(t, op, "A"))?.state).toBe("scanning");
   });
 
+  test("Scans missed before Stop don't make the next Run start as not reporting", async () => {
+    const t = makeTest();
+    const { op, ids } = await fleet(t, ["A"]);
+    const [a] = ids as [Id<"receivers">];
+    await op.mutation(api.runs.start, {
+      cadence: { kind: "oneMinute", hours: 1, revertMinutes: 5 },
+    });
+    // The phone heartbeats but its HackRF is already packed away: three Scans close without it.
+    await advance(t, 30_000);
+    for (let k = 0; k < 4; k++) {
+      await beat(t, a);
+      await advance(t, 60_000);
+    }
+    expect((await status(t, op, "A"))?.reasons.map((r) => r.code)).toEqual(["missed_scans"]);
+    await op.mutation(api.runs.stop, {});
+    await advance(t, 10 * 60_000);
+
+    await op.mutation(api.runs.start, { cadence: { kind: "steady", minutes: 15 } });
+    await beat(t, a);
+    expect(await status(t, op, "A")).toMatchObject({ state: "scanning", reasons: [] });
+  });
+
   test("a pinned Receiver's GPS far from the pin for 5 minutes raises Moved?", async () => {
     const t = makeTest();
     const { op, ids } = await fleet(t, ["A"]);
@@ -185,6 +240,58 @@ describe("health on sync", () => {
       reasons: [{ text: "Moved?" }],
     });
     expect(await alerts(op)).toEqual([["pin_drift", "open", "warning"]]);
+  });
+
+  test("Moved? ends when the Operator sets the pin again or switches to live GPS", async () => {
+    const t = makeTest();
+    const { op, ids } = await fleet(t, ["A"]);
+    const [a] = ids as [Id<"receivers">];
+    const place = async (position: Doc<"receivers">["config"]["position"]) => {
+      const r = (await op.query(api.receivers.list, {})).find((x) => x._id === a);
+      if (!r) throw new Error("no Receiver");
+      await op.mutation(api.receivers.pushConfig, {
+        changes: [{ receiverId: a, expectedV: r.configV, values: { ...r.config, position } }],
+      });
+    };
+    const book = () =>
+      t.run(async (ctx) => (await ctx.db.query("receiverStatus").first())?.book.moved);
+    const drift = async () => {
+      await place({ mode: "pinned", lat: 12.98, lng: 77.6 });
+      await beat(t, a);
+      await advance(t, 5 * 60_000);
+      await beat(t, a);
+      expect(await alerts(op)).toEqual([["pin_drift", "open", "warning"]]);
+    };
+
+    // The pin corrected in the Position editor, not through the alarm's own buttons.
+    await drift();
+    await place({ mode: "pinned", lat: here.lat, lng: here.lng });
+    expect(await book()).toBe(false);
+    expect(await alerts(op)).toEqual([]);
+    await beat(t, a);
+    expect((await status(t, op, "A"))?.reasons.map((r) => r.code)).not.toContain("moved");
+
+    // Live GPS has no pin to drift from: its Fixes must not stay flagged "Receiver moved?".
+    await drift();
+    await place({ mode: "live" });
+    expect(await book()).toBe(false);
+    expect(await alerts(op)).toEqual([]);
+  });
+
+  test("a live Receiver left with the Moved? latch drops it on its next sync", async () => {
+    const t = makeTest();
+    const { ids } = await fleet(t, ["A"]);
+    const [a] = ids as [Id<"receivers">];
+    const latch = (moved?: boolean) =>
+      t.run(async (ctx) => {
+        const s = await ctx.db.query("receiverStatus").first();
+        if (s && moved !== undefined)
+          await ctx.db.patch("receiverStatus", s._id, { book: { ...s.book, moved } });
+        return s?.book.moved;
+      });
+    await latch(true);
+    await beat(t, a);
+    expect(await latch()).toBe(false);
   });
 
   test("Degraded for over 15 minutes raises a warning on the next sync", async () => {

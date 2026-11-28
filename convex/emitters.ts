@@ -2,6 +2,7 @@ import { paginationOptsValidator } from "convex/server";
 import { v } from "convex/values";
 import type { Doc } from "./_generated/dataModel";
 import { type MutationCtx, type QueryCtx, query } from "./_generated/server";
+import { channelOf, snapToRaster } from "./lib/channelMath";
 import { distanceM } from "./lib/geo";
 import { requireOperator } from "./lib/guards";
 
@@ -56,13 +57,28 @@ export async function updateFleet(
   });
 }
 
-const boardView = (b: Doc<"emitterBoards">) => ({
-  scan: b.scan,
-  at: b.at,
-  rasterHz: b.rasterHz,
-  receivers: b.receivers,
-  items: b.items,
-});
+/**
+ * A packed board names each Emitter by its Channel, read as `ch * rasterHz`. A Watchlist entry
+ * that a raster change left off the raster still names its Channel's Emitter (its Fixes and
+ * alerts are under the entry's frequency), so those names go alongside.
+ */
+async function boardView(ctx: QueryCtx, b: Doc<"emitterBoards">) {
+  const watch = (await ctx.db.query("watchlist").take(200)).map((w) => w.freqHz);
+  const named = watch.flatMap((freqHz) => {
+    const centre = snapToRaster(freqHz, b.rasterHz);
+    return centre === freqHz || watch.includes(centre)
+      ? []
+      : [{ ch: channelOf(freqHz, b.rasterHz), freqHz }];
+  });
+  return {
+    scan: b.scan,
+    at: b.at,
+    rasterHz: b.rasterHz,
+    receivers: b.receivers,
+    items: b.items,
+    named,
+  };
+}
 
 /** Per-Scan subscription: the newest Emitter board (packed; the website decodes it). */
 export const board = query({
@@ -70,7 +86,7 @@ export const board = query({
   handler: async (ctx) => {
     await requireOperator(ctx);
     const latest = await ctx.db.query("emitterBoards").withIndex("by_at").order("desc").first();
-    return latest && boardView(latest);
+    return latest && (await boardView(ctx, latest));
   },
 });
 
@@ -83,9 +99,12 @@ export const boardOf = query({
       .query("emitterBoards")
       .withIndex("by_scan", (q) => q.eq("scan", scanId))
       .first();
-    return b && boardView(b);
+    return b && (await boardView(ctx, b));
   },
 });
+
+const EMITTER_ALERTS = ["new", "heard", "moved", "silent"] as const;
+const ALERT_STATES = ["open", "acknowledged", "resolved"] as const;
 
 /** Everything about one Emitter, keyed by its name. Re-runs when it gets a stored Fix. */
 export const detail = query({
@@ -114,12 +133,31 @@ export const detail = query({
         .order("desc")
         .filter((q) => q.eq(q.field("kind"), "change"))
         .first());
-    const alerts = await ctx.db
-      .query("alerts")
-      .withIndex("by_subjectKey_and_type_and_state")
-      .filter((q) => q.eq(q.field("subjectKey"), `ch:${freqHz}`))
-      .order("desc")
-      .take(10);
+    // The index runs by type, then state, then time: read across it, ten old resolved alerts of
+    // one type would be all there is. Each pair's newest instead, open ones first.
+    const alerts = (
+      await Promise.all(
+        EMITTER_ALERTS.flatMap((type) =>
+          ALERT_STATES.map((state) =>
+            ctx.db
+              .query("alerts")
+              .withIndex("by_subjectKey_and_type_and_state", (q) =>
+                q.eq("subjectKey", `ch:${freqHz}`).eq("type", type).eq("state", state),
+              )
+              .order("desc")
+              .take(10),
+          ),
+        ),
+      )
+    )
+      .flat()
+      .sort(
+        (a, b) =>
+          Number(b.state === "open") - Number(a.state === "open") ||
+          b.lastAt - a.lastAt ||
+          b._creationTime - a._creationTime,
+      )
+      .slice(0, 10);
     return { watch, activity, recent, full, alerts };
   },
 });

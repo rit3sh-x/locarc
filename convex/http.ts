@@ -11,7 +11,9 @@ authComponent.registerRoutes(http, createAuth);
 
 /**
  * The promoted APK, for the Receiver whose token comes with the request: a removed or re-paired
- * phone is refused here, unlike a storage URL, which anyone holding it can fetch.
+ * phone is refused here. An active one is sent on to the stored file, not handed its bytes: an
+ * HTTP action's reply stops at 20 MiB and the APK is larger. That file's URL works for whoever
+ * holds it, so a phone removed later can still fetch this one build, never a newer one.
  */
 http.route({
   path: APK_PATH,
@@ -25,14 +27,11 @@ http.route({
       if (code === null) throw e;
       return new Response(code, { status: code === "REVOKED" ? 403 : 401 });
     }
-    const apk = storageId && (await ctx.storage.get(storageId));
-    if (!apk) return new Response("No promoted release", { status: 404 });
-    // Streamed: the APK can outgrow the 64 MiB an HTTP action may hold in memory.
-    return new Response(apk.stream(), {
-      headers: {
-        "Content-Type": "application/vnd.android.package-archive",
-        "Cache-Control": "no-store",
-      },
+    const url = storageId && (await ctx.storage.getUrl(storageId));
+    if (!url) return new Response("No promoted release", { status: 404 });
+    return new Response(null, {
+      status: 302,
+      headers: { Location: url, "Cache-Control": "no-store" },
     });
   }),
 });

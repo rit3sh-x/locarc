@@ -57,7 +57,13 @@ function trackDrift(
   now: number,
 ): Book {
   const pin = receiver.config.position;
-  if (pin.mode !== "pinned" || !position) return book;
+  // Live GPS has no pin to drift from.
+  if (pin.mode !== "pinned") {
+    return book.moved || book.driftSince !== null || book.driftMuted
+      ? { ...book, moved: false, driftSince: null, driftMuted: false }
+      : book;
+  }
+  if (!position) return book;
   const far = distanceM(position, pin) > THRESHOLDS.driftM + position.accuracyM;
   if (!far) return { ...book, driftSince: null, driftMuted: false };
   if (book.driftMuted) return book;
@@ -290,7 +296,9 @@ export const sync = mutation({
         : slice
           ? (slice.startHz + slice.endHz) / 2
           : null;
-      stored.push({ partial: r.stopReason !== null, clippedHz });
+      // A window an Operator cut short (a pause, a calibration) says nothing about the Receiver.
+      const commanded = r.stopReason === "paused" || r.stopReason === "calibrating";
+      stored.push({ partial: r.stopReason !== null && !commanded, clippedHz });
     }
 
     const hb = args.heartbeat;
@@ -338,8 +346,11 @@ export const sync = mutation({
       if ((hb.hackrf.faults.POWER_FLAPPING ?? 0) > 0) book.flappingAt = now;
       book = trackDrift(book, receiver, position, now);
       book = await rearmDeadMan(ctx, receiver._id, book);
+      // Old firmware rides on every heartbeat while that HackRF is attached: logged when it appears.
+      const standing = (status.snapshot?.hackrf.faults.FIRMWARE_UNSUPPORTED ?? 0) > 0;
       const faults = Object.entries(hb.hackrf.faults).filter(
-        ([, n]) => Number.isFinite(n) && n > 0,
+        ([code, n]) =>
+          Number.isFinite(n) && n > 0 && !(standing && code === "FIRMWARE_UNSUPPORTED"),
       );
       if (faults.length > 0) {
         const text = faults.map(([code, n]) => `${code} ×${n}`).join(", ");

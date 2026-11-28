@@ -55,6 +55,8 @@ export function ScanControl() {
   // Phones upload at the end of each window, so the newest Scan with reports (or closed) is
   // the one to count; the current one is still listening.
   const scan = live.scans.find((s) => s.reported > 0 || s.state !== "collecting") ?? live.scans[0];
+  // Stop discards the Scan whose window is running: the newest, while it collects.
+  const inProgress = live.scans[0]?.state === "collecting" ? live.scans[0] : null;
   const running = run !== null && now >= run.startedAt;
   const nextBoundary =
     run && run.startedAt + (scanIndexAt(run.startedAt, run.periodMs, now) + 1) * run.periodMs;
@@ -71,10 +73,7 @@ export function ScanControl() {
   const confirm = {
     start: {
       title: "Start scanning?",
-      lines: [
-        `Run ${(run?.number ?? 0) + 1} starts at ${clock(nextStart)}.`,
-        `Cadence: ${describeCadence(cadence)}.`,
-      ],
+      lines: [`The Run starts at ${clock(nextStart)}.`, `Cadence: ${describeCadence(cadence)}.`],
       label: "Start",
       action: () => start({ cadence }),
     },
@@ -91,8 +90,8 @@ export function ScanControl() {
       title: `Stop Run ${run?.number}?`,
       lines: [
         `Ends Run ${run?.number} now.`,
-        scan?.state === "collecting"
-          ? `Scan ${scanNumber(scan.k)} is still collecting and is discarded.`
+        inProgress
+          ? `Scan ${scanNumber(inProgress.k)} is still collecting and is discarded.`
           : "No Scan is in progress.",
       ],
       label: "Stop scanning",

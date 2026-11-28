@@ -359,7 +359,16 @@ function MatrixRow({
                 label={`${c.label} for ${r.name}`}
                 value={value}
                 onDone={(v) => {
-                  if (v !== undefined) onStage({ [c.field]: v });
+                  // An offset typed by hand is no longer the calibration's, or the default.
+                  if (v !== undefined)
+                    onStage(
+                      c.field === "offsetDb"
+                        ? {
+                            offsetDb: v,
+                            offsetSource: v === desired ? r.config.offsetSource : "manual",
+                          }
+                        : { [c.field]: v },
+                    );
                   onEdit(null);
                 }}
               />

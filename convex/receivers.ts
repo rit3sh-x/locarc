@@ -281,6 +281,17 @@ export async function pushReceiverConfig(
     "config",
     `Config v${v} by ${author}: ${[...prefix, ...diff].join("; ")}`,
   );
+  // "Moved?" was about the old pin: a position the Operator just set starts with a clean slate.
+  if (!sameValue(values.position, r.config.position)) {
+    const status = await ctx.db
+      .query("receiverStatus")
+      .withIndex("by_receiver", (q) => q.eq("receiver", r._id))
+      .unique();
+    if (status) {
+      const book = { ...status.book, moved: false, driftSince: null, driftMuted: false };
+      await applyHealth(ctx, await getReceiver(ctx, r._id), status, now, { book });
+    }
+  }
   return v;
 }
 
@@ -364,7 +375,7 @@ export const resolveDrift = mutation({
   handler: async (ctx, { receiverId, action }) => {
     const operator = await requireOperator(ctx);
     let r = await getReceiver(ctx, receiverId);
-    const status = await statusOf(ctx, receiverId);
+    let status = await statusOf(ctx, receiverId);
     if (action === "move" && status.position) {
       const position = {
         mode: "pinned" as const,
@@ -378,6 +389,7 @@ export const resolveDrift = mutation({
         ["Moved the pin to GPS"],
       );
       r = await getReceiver(ctx, receiverId);
+      status = await statusOf(ctx, receiverId);
     }
     const book = { ...status.book, moved: false, driftSince: null, driftMuted: action === "keep" };
     await applyHealth(ctx, r, status, Date.now(), { book });

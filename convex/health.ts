@@ -24,7 +24,7 @@ function healthAlerts(
   const find = (...codes: Reason["code"][]) => reasons.find((r) => codes.includes(r.code));
   if (state === "offline")
     want.set("offline", { severity: "critical", text: reasons[0]?.text ?? "offline" });
-  const critical = find("needs_attention", "permission_denied", "detached");
+  const critical = find("firmware", "needs_attention", "permission_denied", "detached");
   if (critical) want.set("needs_attention", { severity: "critical", text: critical.text });
   const pause = find("paused_battery", "paused_thermal");
   if (pause) want.set("self_pause", { severity: "warning", text: pause.text });

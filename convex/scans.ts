@@ -17,7 +17,7 @@ import { recordFieldSamples } from "./fieldTests";
 import { applyHealth } from "./health";
 import { emitterAlerts, median, NEW_AFTER_QUIET_MS, SILENT_SCANS } from "./lib/alertRules";
 import { decodeBoard, encodeBoard } from "./lib/boardCodec";
-import { formatMHz } from "./lib/channelMath";
+import { channelOf, formatMHz } from "./lib/channelMath";
 import { requireOperator } from "./lib/guards";
 import { decodeReading } from "./lib/readingCodec";
 import {
@@ -116,7 +116,11 @@ async function readInputs(ctx: QueryCtx, scanId: Id<"scans">) {
       pathLossN: version.values.environment.n,
       learning: { firstRunAt: org.firstRunAt, planChange: org.planChange },
       readings,
-      previous: previous && { at: previous.at, items: previous.items },
+      previous: previous && {
+        at: previous.at,
+        items: previous.items,
+        rasterHz: previous.rasterHz,
+      },
       watch: (await ctx.db.query("watchlist").take(200)).map((w) => ({
         freqHz: w.freqHz,
         name: w.name,
@@ -129,20 +133,48 @@ async function readInputs(ctx: QueryCtx, scanId: Id<"scans">) {
   }
 }
 
-/** Activity inside each span: sticky names across longer gaps, and New's 7-day memory. */
+/**
+ * Rows read per span. They come back in frequency order, so a short read of a busy 20 MHz sees
+ * only the names at its low edge. All spans together stay well inside a query's read limits:
+ * once the total is spent, each further span gets the 10 rows it always had.
+ */
+const SPAN_ROWS = 500;
+const SPAN_ROWS_TOTAL = 10_000;
+
+/**
+ * Activity inside each span: sticky names across longer gaps, and New's 7-day memory. The
+ * Emitter's own row (`freqHz`) is always among them, read by name when its span didn't fit.
+ */
 export const activityInSpans = internalQuery({
-  args: { spans: v.array(v.object({ lowHz: v.number(), highHz: v.number() })) },
-  handler: async (ctx, { spans }) =>
-    await Promise.all(
-      spans.map(async ({ lowHz, highHz }) =>
-        (
-          await ctx.db
-            .query("emitterActivity")
-            .withIndex("by_freqHz", (q) => q.gte("freqHz", lowHz).lt("freqHz", highHz))
-            .take(10)
-        ).map((a) => ({ freqHz: a.freqHz, lastLocatedAt: a.lastLocatedAt })),
-      ),
-    ),
+  args: {
+    spans: v.array(v.object({ lowHz: v.number(), highHz: v.number(), freqHz: v.number() })),
+  },
+  handler: async (ctx, { spans }) => {
+    let left = SPAN_ROWS_TOTAL;
+    const found = [];
+    for (const { lowHz, highHz, freqHz } of spans) {
+      const limit = Math.max(10, Math.min(SPAN_ROWS, left));
+      const rows = await ctx.db
+        .query("emitterActivity")
+        .withIndex("by_freqHz", (q) => q.gte("freqHz", lowHz).lt("freqHz", highHz))
+        .take(limit);
+      left -= rows.length;
+      const own =
+        rows.length < limit || rows.some((a) => a.freqHz === freqHz)
+          ? null
+          : await ctx.db
+              .query("emitterActivity")
+              .withIndex("by_freqHz", (q) => q.eq("freqHz", freqHz))
+              .unique();
+      found.push(
+        [...rows, ...(own ? [own] : [])].map((a) => ({
+          freqHz: a.freqHz,
+          lastLocatedAt: a.lastLocatedAt,
+        })),
+      );
+    }
+    return found;
+  },
 });
 
 const placeValidator = v.object({
@@ -239,7 +271,7 @@ export const localize = internalAction({
 
 type Inputs = NonNullable<Awaited<ReturnType<typeof readInputs>>>;
 type SpanLookup = (
-  spans: { lowHz: number; highHz: number }[],
+  spans: { lowHz: number; highHz: number; freqHz: number }[],
 ) => Promise<{ freqHz: number; lastLocatedAt: number }[][]>;
 
 const spanOf = (e: Pick<ScanEmitter, "firstCh" | "widthCh">, raster: number) => ({
@@ -251,10 +283,12 @@ async function localizeScan(input: Inputs, lookup: SpanLookup) {
   const at = input.scan.startsAt;
   const plan = input.run.plan;
   const raster = plan.rasterHz;
-  const previous = input.previous ? decodeBoard(input.previous.items) : [];
-  const prevByName = new Map(previous.map((p) => [p.ch * raster, p]));
-  const recentOnBoard = (freqHz: number) => {
-    const p = prevByName.get(freqHz);
+  // A board from before a raster change counts Channels in other units: start afresh, and let
+  // the activity lookup below carry the names over.
+  const previous = input.previous?.rasterHz === raster ? decodeBoard(input.previous.items) : [];
+  const prevByCh = new Map(previous.map((p) => [p.ch, p]));
+  const recentOnBoard = (ch: number) => {
+    const p = prevByCh.get(ch);
     return p !== undefined && p.missed !== null && p.missed < LEAVES_AFTER_MISSED;
   };
   const watchByName = new Map(input.watch.map((w) => [w.freqHz, w]));
@@ -281,8 +315,11 @@ async function localizeScan(input: Inputs, lookup: SpanLookup) {
 
   // Emitters that appear (located now, not in the last 3 Scans) look up recent activity in
   // their span: a name from it keeps a wide signal's identity across longer gaps.
-  const appearing = emitters.filter((e) => e.estimate && !recentOnBoard(e.freqHz));
-  const found = appearing.length > 0 ? await lookup(appearing.map((e) => spanOf(e, raster))) : [];
+  const appearing = emitters.filter((e) => e.estimate && !recentOnBoard(e.ch));
+  const found =
+    appearing.length > 0
+      ? await lookup(appearing.map((e) => ({ ...spanOf(e, raster), freqHz: e.freqHz })))
+      : [];
   const memory = new Map<number, { lastLocatedAt: number | null; recentInSpan: boolean }>();
   const taken = new Set(emitters.map((e) => e.freqHz));
   appearing.forEach((e, i) => {
@@ -354,7 +391,7 @@ async function localizeScan(input: Inputs, lookup: SpanLookup) {
 
     const watch = watchByName.get(e.freqHz) ?? null;
     const appeared = board.appeared.has(e.freqHz);
-    const prev = prevByName.get(e.freqHz);
+    const prev = prevByCh.get(e.ch);
     const current = { lat: est.lat, lng: est.lng, radiusM: est.uncertaintyM, ptDbm: est.ptDbm };
     const previousPlace = prev?.missed === 0 && prev.position ? prev.position : null;
     const mem = memory.get(e.freqHz);
@@ -372,9 +409,26 @@ async function localizeScan(input: Inputs, lookup: SpanLookup) {
     for (const a of emitterAlerts({ ...base, usual: watch?.home ?? null })) {
       alerts.push({ ...a, subjectKey: `ch:${e.freqHz}`, kind: "event" });
     }
-    // Without a home, the usual spot is the median of earlier Fixes: read only when it moved.
-    if (watch?.rules.moved && !watch.home && previousPlace && kind === "change" && !appeared) {
-      movedCandidates.push({ freqHz: e.freqHz, current, previous: previousPlace });
+    // Without a home, the usual spot is the median of earlier Fixes: read only around a stored
+    // Fix, which a move makes. The Scans after it count too: the one that stores the move is the
+    // first away, and Moved needs 2 in a row.
+    const storedAt = prev?.lastStored?.at;
+    const justStored =
+      storedAt !== undefined &&
+      Math.round((at - storedAt) / input.run.periodMs) <= LEAVES_AFTER_MISSED;
+    if (
+      watch?.rules.moved &&
+      !watch.home &&
+      previousPlace &&
+      (kind === "change" || justStored) &&
+      !appeared
+    ) {
+      movedCandidates.push({
+        freqHz: e.freqHz,
+        current,
+        previous: previousPlace,
+        before: input.previous?.at ?? at,
+      });
     }
     for (const t of input.fieldTests) {
       if (t.freqHz >= span.lowHz && t.freqHz < span.highHz) {
@@ -408,13 +462,21 @@ async function localizeScan(input: Inputs, lookup: SpanLookup) {
     }
   }
 
+  // A board item carries only its Channel, but a watched Emitter's activity is kept under the
+  // entry's own frequency, which a raster change can leave off the raster.
+  const left = board.left.flatMap((l) => {
+    const ch = channelOf(l.freqHz, raster);
+    const watched = input.watch.filter((w) => channelOf(w.freqHz, raster) === ch);
+    return watched.length > 0 ? watched.map((w) => ({ ...l, freqHz: w.freqHz })) : [l];
+  });
+
   return {
     reason,
     heard: emitters.length,
     located: emitters.filter((e) => e.estimate).length,
     board: { receivers, items: encodeBoard(board.items).buffer, rasterHz: raster },
     fixes,
-    left: board.left,
+    left,
     alerts: [...alerts, ...silent],
     resolveSilent: quiet,
     movedCandidates,
@@ -439,7 +501,13 @@ export const applyLocalization = internalMutation({
     alerts: v.array(alertValidator),
     resolveSilent: v.array(v.number()),
     movedCandidates: v.array(
-      v.object({ freqHz: v.number(), current: placeValidator, previous: placeValidator }),
+      v.object({
+        freqHz: v.number(),
+        current: placeValidator,
+        previous: placeValidator,
+        /** When the previous Scan started: the usual spot comes from Fixes older than both. */
+        before: v.number(),
+      }),
     ),
     samples: v.array(v.object({ testId: v.id("fieldTests"), sample: sampleValidator })),
   },
@@ -450,7 +518,7 @@ export const applyLocalization = internalMutation({
     const at = scan.startsAt;
     const now = Date.now();
 
-    // Moved needs the usual spot before this Scan's Fix is written.
+    // Moved needs the usual spot from before both Scans, read before this Scan's Fix is written.
     const moved: AlertInput[] = [];
     for (const c of a.movedCandidates) {
       const watch = await ctx.db
@@ -459,7 +527,7 @@ export const applyLocalization = internalMutation({
         .unique();
       const earlier = await ctx.db
         .query("fixes")
-        .withIndex("by_freqHz_and_at", (q) => q.eq("freqHz", c.freqHz).lt("at", at))
+        .withIndex("by_freqHz_and_at", (q) => q.eq("freqHz", c.freqHz).lt("at", c.before))
         .order("desc")
         .take(10);
       for (const m of emitterAlerts({
@@ -534,7 +602,19 @@ export const applyLocalization = internalMutation({
     const feed = await ctx.db.query("fieldFeed").first();
     if (!feed?.board || feed.board.at < at) await pointFeedAt(ctx, { id: boardId, at });
 
-    for (const alert of [...a.alerts, ...moved]) await raiseAlert(ctx, alert, now);
+    // An entry removed, or its Silent rule switched off, while this Scan localized stays quiet:
+    // nothing would ever resolve the alert.
+    const silentOn = new Set(
+      a.alerts.some((x) => x.type === "silent")
+        ? (await ctx.db.query("watchlist").take(200))
+            .filter((w) => w.rules.silent)
+            .map((w) => `ch:${w.freqHz}`)
+        : [],
+    );
+    for (const alert of [...a.alerts, ...moved]) {
+      if (alert.type === "silent" && !silentOn.has(alert.subjectKey)) continue;
+      await raiseAlert(ctx, alert, now);
+    }
     for (const freqHz of a.resolveSilent) await resolveAlert(ctx, `ch:${freqHz}`, "silent", now);
     // Located again: Silent clears.
     for (const f of a.fixes) await resolveAlert(ctx, `ch:${f.freqHz}`, "silent", now);

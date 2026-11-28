@@ -99,7 +99,7 @@ describe("every threshold's reason", () => {
       base({
         book: {
           ...emptyBook(),
-          recentClipped: [false, false, true],
+          recentClipped: [true, false, true],
           clippedHz: 418.15e6,
         },
       }),
@@ -138,7 +138,7 @@ describe("every threshold's reason", () => {
             ...emptyBook(),
             missed: 1,
             recentPartial: [true, false, false, false, false],
-            recentClipped: [true, false, false, false],
+            recentClipped: [true, true, false, false, true],
           },
           configPendingSince: NOW - 9 * 60_000,
         },
@@ -152,6 +152,12 @@ describe("every threshold's reason", () => {
       ),
     );
     expect(r).toEqual({ state: "scanning", reasons: [] });
+  });
+
+  test("low battery informs but keeps scanning: it no longer pauses the phone", () => {
+    const r = evaluate(base({}, { battery: 0.1, charging: false }));
+    expect(r.state).toBe("scanning");
+    expect(r.reasons.map((x) => x.text)).toEqual(["battery 10%"]);
   });
 
   test("missed Scans only count while a Run is active; GPS accuracy is ignored when pinned", () => {

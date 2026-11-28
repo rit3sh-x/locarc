@@ -1,5 +1,6 @@
 package dev.locarc.app
 
+import android.app.Activity
 import android.app.ActivityManager
 import android.app.ApplicationExitInfo
 import android.app.Notification
@@ -16,6 +17,8 @@ import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
+import android.os.SystemClock
 import androidx.core.content.ContextCompat
 import dev.locarc.core.ErrorReport
 import dev.locarc.core.Release
@@ -35,6 +38,7 @@ import java.security.MessageDigest
 class ScanService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private var watch: Job? = null
+    private var awake: PowerManager.WakeLock? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -57,6 +61,12 @@ class ScanService : Service() {
             ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE or
                 if (location) ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION else 0
         startForeground(ID, notification("Starting", null), types)
+        // A foreground service alone lets the phone sleep, and every engine timer stops with it: with no
+        // HackRF open to keep the USB bus up, the heartbeat would stop and the Receiver read as Offline.
+        if (awake == null) {
+            val power = getSystemService(PowerManager::class.java)
+            awake = power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "locarc:scan").apply { acquire() }
+        }
         val engine = graph.startEngine()
         watch?.cancel()
         watch =
@@ -83,6 +93,8 @@ class ScanService : Service() {
 
     override fun onDestroy() {
         scope.coroutineContext[Job]?.cancel()
+        awake?.release()
+        awake = null
         super.onDestroy()
     }
 
@@ -112,15 +124,34 @@ class BootReceiver : BroadcastReceiver() {
     }
 }
 
-/** A promoted release: Wi-Fi download, SHA-256 and size check, then Android's install prompt. */
+/**
+ * A promoted release: Wi-Fi download, SHA-256 and size check, then Android's install prompt.
+ * Android only lets the prompt open over a visible app, and a Receiver mostly runs with no one
+ * there: the prompt is kept and shown when the app is next on screen.
+ */
 class Updater(
     private val context: Context,
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var busy = false
 
+    /** The versionCode waiting in an install session, and that session. */
+    private var staged: Pair<Int, Int>? = null
+
+    /**
+     * A session's confirmation prompt, kept until the session settles: left unanswered (Home, a tap
+     * beside it) it goes without a word and the session stays, so it is shown again.
+     */
+    private var prompt: Pair<Int, Intent>? = null
+    private var shownAt: Long? = null
+    private var screen: Activity? = null
+
+    @Synchronized
     fun offer(release: Release) {
         if (busy || !unmetered()) return
+        // Every control document offers the release again: one download and one session are enough.
+        val installer = context.packageManager.packageInstaller
+        if (staged?.let { it.first == release.versionCode && installer.getSessionInfo(it.second) != null } == true) return
         busy = true
         scope.launch {
             try {
@@ -139,13 +170,54 @@ class Updater(
                     )
                     return@launch
                 }
-                install(apk)
+                val session = install(apk)
+                synchronized(this@Updater) { staged = release.versionCode to session }
             } catch (e: Exception) {
                 context.graph.report(ErrorReport("UpdateFailed", e.message ?: "download failed", null, "updater"))
             } finally {
-                busy = false
+                synchronized(this@Updater) { busy = false }
             }
         }
+    }
+
+    /** The installer wants the Operator's confirmation for [session]. */
+    @Synchronized
+    fun confirm(
+        session: Int,
+        intent: Intent,
+    ) {
+        prompt = session to intent
+        shownAt = null
+        // Off screen Android drops this launch without a word; it is shown again from onScreen.
+        if (screen == null) runCatching { context.startActivity(Intent(intent).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
+        show()
+    }
+
+    /** [session] went through, failed, was declined or was abandoned for a newer one. */
+    @Synchronized
+    fun settled(session: Int) {
+        if (prompt?.first == session) prompt = null
+    }
+
+    /** The activity on screen, or null once it leaves. */
+    @Synchronized
+    fun onScreen(activity: Activity?) {
+        screen = activity
+        show()
+    }
+
+    private fun show() {
+        val activity = screen ?: return
+        val (session, intent) = prompt ?: return
+        if (context.packageManager.packageInstaller.getSessionInfo(session) == null) {
+            prompt = null
+            return
+        }
+        // Not again at once: the app is back on screen the moment the prompt is answered, and an
+        // approved session is still there while it installs.
+        val now = SystemClock.elapsedRealtime()
+        if (shownAt?.let { now - it < RESHOW_MS } == true) return
+        if (runCatching { activity.startActivity(intent) }.isSuccess) shownAt = now
     }
 
     private fun unmetered(): Boolean {
@@ -154,8 +226,10 @@ class Updater(
         return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
     }
 
-    private fun install(apk: ByteArray) {
+    private fun install(apk: ByteArray): Int {
         val installer = context.packageManager.packageInstaller
+        // Sessions nobody confirmed are dropped first: Android allows an app only so many.
+        installer.mySessions.forEach { runCatching { installer.abandonSession(it.sessionId) } }
         val params =
             PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL).apply {
                 setAppPackageName(context.packageName)
@@ -167,6 +241,11 @@ class Updater(
             val pending = PendingIntent.getBroadcast(context, id, intent, PendingIntent.FLAG_MUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
             session.commit(pending.intentSender)
         }
+        return id
+    }
+
+    private companion object {
+        const val RESHOW_MS = 60_000L
     }
 }
 
@@ -176,16 +255,19 @@ class InstallReceiver : BroadcastReceiver() {
         context: Context,
         intent: Intent,
     ) {
-        if (intent.getIntExtra(PackageInstaller.EXTRA_STATUS, -1) == PackageInstaller.STATUS_PENDING_USER_ACTION) {
-            @Suppress("DEPRECATION")
-            val confirm =
-                if (Build.VERSION.SDK_INT >= 33) {
-                    intent.getParcelableExtra(Intent.EXTRA_INTENT, Intent::class.java)
-                } else {
-                    intent.getParcelableExtra(Intent.EXTRA_INTENT)
-                }
-            confirm?.let { context.startActivity(it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
+        val session = intent.getIntExtra(PackageInstaller.EXTRA_SESSION_ID, -1)
+        if (intent.getIntExtra(PackageInstaller.EXTRA_STATUS, -1) != PackageInstaller.STATUS_PENDING_USER_ACTION) {
+            context.graph.updater.settled(session)
+            return
         }
+        @Suppress("DEPRECATION")
+        val confirm =
+            if (Build.VERSION.SDK_INT >= 33) {
+                intent.getParcelableExtra(Intent.EXTRA_INTENT, Intent::class.java)
+            } else {
+                intent.getParcelableExtra(Intent.EXTRA_INTENT)
+            }
+        confirm?.let { context.graph.updater.confirm(session, it) }
     }
 }
 

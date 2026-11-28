@@ -154,10 +154,20 @@ export const passMs = (plan: Pick<SweepPlan, "segments">) => tuneCount(plan) * T
 export const passesInFixWindow = (plan: Pick<SweepPlan, "segments">) =>
   Math.floor(FIX_WINDOW_MS / passMs(plan));
 
+/**
+ * A segment as the phone reads it: edges in whole Hz. A value typed in MHz can be stored a
+ * fraction of a Hz off (2064.213 MHz is 2064213000.0000002 Hz), which would add a slice the
+ * phone never sends and shift every later index.
+ */
+const wholeHz = (s: Segment): Segment => ({
+  startHz: Math.round(s.startHz),
+  endHz: Math.round(s.endHz),
+});
+
 /** The plan's 5 MHz slices, in order: each segment from its start, its last slice shorter. */
 export function slices(plan: Pick<SweepPlan, "segments">): Segment[] {
   const out: Segment[] = [];
-  for (const s of plan.segments) {
+  for (const s of plan.segments.map(wholeHz)) {
     for (let lo = s.startHz; lo < s.endHz; lo += SLICE_HZ) {
       out.push({ startHz: lo, endHz: Math.min(s.endHz, lo + SLICE_HZ) });
     }
@@ -168,7 +178,7 @@ export function slices(plan: Pick<SweepPlan, "segments">): Segment[] {
 /** Index of the slice holding a frequency, or −1 outside the plan. */
 export function sliceOf(plan: Pick<SweepPlan, "segments">, freqHz: number): number {
   let i = 0;
-  for (const s of plan.segments) {
+  for (const s of plan.segments.map(wholeHz)) {
     const n = Math.ceil((s.endHz - s.startHz) / SLICE_HZ);
     if (freqHz >= s.startHz && freqHz < s.endHz)
       return i + Math.floor((freqHz - s.startHz) / SLICE_HZ);

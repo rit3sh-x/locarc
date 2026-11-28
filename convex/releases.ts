@@ -196,8 +196,9 @@ export const downloadUrl = query({
     const r = await latestPromoted(ctx);
     if (!r) return null;
     // Current builds fetch through APK_PATH with their Receiver token, checked on every request.
-    // ponytail: builds from before 2026-11-03 send no flag and still get the bearer storage URL,
-    // which outlives a removal; drop this branch once every Receiver runs a newer build.
+    // ponytail: builds from before 2026-11-03 send no flag and are handed the storage URL here,
+    // without the route's check on each download; drop this branch once every Receiver runs a
+    // newer build.
     const url = authenticated
       ? `${env.CONVEX_SITE_URL}${APK_PATH}`
       : await ctx.storage.getUrl(r.storageId);

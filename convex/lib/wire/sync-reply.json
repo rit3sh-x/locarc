@@ -1,11 +1,9 @@
 {
-  "comment": "A sample sync reply as the HTTP API returns it (Convex JSON). The Kotlin client must parse it; `board.items` decodes with wire/board.golden.json's layout. Regenerate with WRITE_WIRE=1 bun test convex/sync.wire.test.ts.",
+  "comment": "A sample sync reply as the HTTP API returns it (format json: bytes are plain base64 strings). The Kotlin client must parse it; `board.items` decodes with wire/board.golden.json's layout. Regenerate with WRITE_WIRE=1 bun test convex/sync.wire.test.ts.",
   "value": {
     "board": {
       "at": 1792323960000,
-      "items": {
-        "$bytes": "AQMADIIAAAqCAAAFAAAAAQoC4Pz5/BwMADT7/VRFAwm2A7cA7C77/RQ/Awn8A7MAATD41WqahwAAmocAAAEABAQCQQA2/Vb9zyYQ6sUAggWgBLYAKQEQ6sUAggWgBLYAKQECfAbWajD6AgAA+AIAQAYCAAAA/wCA2f25AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
-      },
+      "items": "AQMADIIAAAqCAAAFAAAAAQoC4Pz5/BwMADT7/VRFAwm2A7cA7C77/RQ/Awn8A7MAATD41WqahwAAmocAAAEABAQCQQA2/Vb9zyYQ6sUAggWgBLYAKQEQ6sUAggWgBLYAKQECfAbWajD6AgAA+AIAQAYCAAAA/wCA2f25AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
       "rasterHz": 12500,
       "receivers": [
         {

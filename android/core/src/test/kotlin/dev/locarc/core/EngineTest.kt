@@ -5,8 +5,11 @@ import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import java.nio.file.Files
+import kotlin.math.abs
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNotNull
@@ -28,7 +31,8 @@ class EngineTest {
 
     private inner class World(
         val scope: TestScope,
-        skewMs: Long = 0,
+        /** How far the phone's own clock is from the server's; Android or a user can step it. */
+        var skewMs: Long = 0,
     ) {
         val dir = Files.createTempDirectory("engine").toFile()
         val server = { t0 + scope.testScheduler.currentTime }
@@ -58,13 +62,14 @@ class EngineTest {
             paused: Boolean = false,
             configV: Int = 1,
             lna: Int = 32,
+            periodMs: Long = 15_000,
         ) = ControlDoc(
             run =
                 RunInfo(
                     runId = "run1",
                     number = 1,
                     startsAt = (server() / 60_000 + 1) * 60_000,
-                    periodMs = 15_000,
+                    periodMs = periodMs,
                     plan = plan,
                     fixWindowMs = 10_000,
                     uploadMarginMs = 3_000,
@@ -145,6 +150,34 @@ class EngineTest {
                     .readings()
                     .last()
                     .stopReason,
+            )
+        }
+
+    @Test
+    fun `a HackRF plugged in or out between Scans shows at once and is reported`() =
+        runTest {
+            val w = world()
+            advanceTimeBy(1_000)
+            assertEquals("ready", w.engine.state.value.hackrf)
+            w.hackrf.detached = true
+            w.engine.onDetached()
+            advanceTimeBy(1_000)
+            assertEquals("detached", w.engine.state.value.hackrf)
+            val before = w.backend.syncs.size
+            w.hackrf.detached = false
+            w.engine.onAttached()
+            advanceTimeBy(1_000)
+            assertEquals("ready", w.engine.state.value.hackrf)
+            assertTrue(w.backend.syncs.size > before, "reported without waiting for the next sync")
+            assertEquals(
+                "ready",
+                w.backend.syncs
+                    .last()
+                    .getValue("heartbeat")
+                    .jsonObject
+                    .getValue("hackrf")
+                    .jsonObject
+                    .s("state"),
             )
         }
 
@@ -307,7 +340,8 @@ class EngineTest {
 
     @Test
     fun `the outbox keeps Readings through outages and drains them, newest first`() =
-        runTest {
+        // Sixty windows of DSP: about the minute runTest allows by default on a slow machine.
+        runTest(timeout = 3.minutes) {
             val w = world()
             w.backend.failSyncs = 1_000
             w.engine.onControl(w.run())
@@ -333,14 +367,17 @@ class EngineTest {
             w.backend.failSyncs = 0
             w.engine.requestSync()
             advanceTimeBy(10.minutes)
-            val hb =
-                w.backend.syncs
-                    .first()
-                    .getValue("heartbeat")
-                    .jsonObject
-                    .getValue("outbox")
-                    .jsonObject
-            assertTrue(hb.d("dropped")!! >= 1.0)
+            // Counted once the sync has confirmed the clock their age is judged on, so by the heartbeat after it.
+            val dropped =
+                w.backend.syncs.maxOf {
+                    it
+                        .getValue("heartbeat")
+                        .jsonObject
+                        .getValue("outbox")
+                        .jsonObject
+                        .d("dropped")!!
+                }
+            assertTrue(dropped >= 1.0)
             assertEquals(emptyList(), w.backend.readings())
         }
 
@@ -360,6 +397,362 @@ class EngineTest {
             // Scanning resumes afterwards.
             val after = w.backend.readings().last()
             assertNull(after.stopReason)
+        }
+
+    @Test
+    fun `on a slow cadence the phone still heartbeats inside the backend's 12 minute Offline threshold`() =
+        runTest {
+            val w = world()
+            w.engine.onConditions(Conditions(battery = 0.6, charging = false))
+            w.engine.onControl(w.run(periodMs = 15 * 60_000))
+            advanceTimeBy(1.hours)
+            assertTrue(w.backend.readings().size >= 3, "Readings ${w.backend.readings().size}")
+            val sent = w.backend.syncs.map { it.d("sentAt")!! }
+            val silence = sent.zipWithNext { a, b -> b - a }.max()
+            assertTrue(silence < 12 * 60_000, "longest silence ${silence / 60_000} min")
+        }
+
+    @Test
+    fun `a pause and a resume back to back mid-window leave the Receiver scanning`() =
+        runTest {
+            val w = world()
+            val doc = w.run()
+            w.engine.onControl(doc)
+            advanceTimeBy(64_000)
+            w.engine.onControl(doc.copy(paused = true))
+            w.engine.onControl(doc)
+            advanceTimeBy(2.minutes)
+            assertEquals("Scanning", w.engine.state.value.status)
+            assertTrue(w.backend.readings().any { it.k > 0 && it.stopReason == null }, "no Scan after the resume")
+        }
+
+    @Test
+    fun `a second control document during a calibration does not start it again`() =
+        runTest {
+            val w = world()
+            val doc = w.run()
+            w.engine.onControl(doc)
+            advanceTimeBy(70_000)
+            val cal = doc.copy(commands = listOf(Command(1, "calibrate", "session1", 433.92e6, 4.0, "full")))
+            w.engine.onControl(cal)
+            advanceTimeBy(2_000)
+            // A config push lands while the phone is still measuring.
+            w.engine.onControl(cal.copy(configV = 2))
+            advanceTimeBy(1.minutes)
+            val results = w.backend.syncs.flatMap { it["calibration"]?.jsonArray.orEmpty() }
+            assertEquals(1, results.size)
+            assertNull(
+                w.backend
+                    .readings()
+                    .last()
+                    .stopReason,
+            )
+        }
+
+    @Test
+    fun `a restarted app fetches the fleet again instead of showing an empty Map`() =
+        runTest {
+            val w = world()
+            w.backend.fleetAt = 5
+            advanceTimeBy(1_000)
+            assertEquals(1, w.engine.state.value.fleet.size)
+            w.engine.shutdown()
+            val restarted = w.make().also { it.start() }
+            advanceTimeBy(1_000)
+            assertEquals(1, restarted.state.value.fleet.size)
+        }
+
+    /** The control document can beat the first sync, so the scan loop starts on the phone's own clock. */
+    private fun TestScope.scansOnTimeWithClockOffBy(days: Long) {
+        val w = world(skewMs = days * 24 * 3_600_000)
+        w.backend.latencyMs = 200
+        w.engine.onControl(w.run())
+        advanceTimeBy(2.minutes)
+        val first = w.backend.readings().firstOrNull()
+        assertNotNull(first, "no Reading in the Run's first two minutes")
+        assertEquals(0, first.k)
+        assertEquals(12_000, first.windowMs)
+    }
+
+    @Test
+    fun `a phone clock 20 days behind is followed once the first sync corrects it`() = runTest { scansOnTimeWithClockOffBy(-20) }
+
+    @Test
+    fun `a phone clock 20 days ahead is followed once the first sync corrects it`() = runTest { scansOnTimeWithClockOffBy(20) }
+
+    @Test
+    fun `a clock corrected inside a window drops that window and goes on with the real Scans`() =
+        runTest {
+            // 20 days ahead and never synced: windows open on the phone's own clock until a sync gets through.
+            val w = World(this, skewMs = 20L * 24 * 3_600_000)
+            w.backend.failSyncs = 1_000
+            w.engine.start()
+            w.engine.onControl(w.run())
+            advanceTimeBy(20_000)
+            w.backend.failSyncs = 0
+            w.engine.requestSync()
+            advanceTimeBy(2.minutes)
+            val ks = w.backend.readings().map { it.k }
+            assertTrue(0L in ks, "Scans heard after the correction: $ks")
+            assertTrue(ks.all { it in 0..5 }, "only Scans of the Run: $ks")
+        }
+
+    @Test
+    fun `a version older than the release allows stops scanning and says Update required`() =
+        runTest {
+            val w = world()
+            val doc = w.run()
+            w.engine.onControl(doc.copy(release = Release(120, "1.2.0", "00", 1, minSupported = 110)))
+            advanceTimeBy(2.minutes)
+            assertEquals("Update required", w.engine.state.value.status)
+            assertEquals(emptyList(), w.backend.readings())
+            // A release this version may stay on lets it scan again.
+            w.engine.onControl(doc.copy(release = Release(120, "1.2.0", "00", 1, minSupported = 100)))
+            advanceTimeBy(1.minutes)
+            assertEquals("Scanning", w.engine.state.value.status)
+            assertTrue(w.backend.readings().isNotEmpty(), "no Scan once supported again")
+        }
+
+    private fun World.lastHackrf() =
+        backend.syncs
+            .last()
+            .getValue("heartbeat")
+            .jsonObject
+            .getValue("hackrf")
+            .jsonObject
+
+    @Test
+    fun `a Receiver started without its HackRF reports it detached since the start`() =
+        runTest {
+            val w = World(this)
+            w.hackrf.detached = true
+            w.engine.start()
+            w.engine.onControl(w.run())
+            advanceTimeBy(2.minutes)
+            assertEquals("detached", w.lastHackrf().s("state"))
+            assertNotNull(w.lastHackrf().d("detachedSince"))
+        }
+
+    @Test
+    fun `unplugging a HackRF that was waiting for USB access clears the permission alarm`() =
+        runTest {
+            val w = World(this)
+            w.hackrf.openFault = Fault.PERMISSION_DENIED
+            w.engine.start()
+            advanceTimeBy(1_000)
+            assertEquals("needs_permission", w.engine.state.value.hackrf)
+            w.hackrf.openFault = null
+            w.hackrf.detached = true
+            w.engine.onDetached()
+            advanceTimeBy(1_000)
+            assertEquals("detached", w.engine.state.value.hackrf)
+            assertEquals("Idle", w.engine.state.value.status)
+            assertEquals("detached", w.lastHackrf().s("state"))
+        }
+
+    @Test
+    fun `the Scan countdown goes when scanning stops`() =
+        runTest {
+            val w = world()
+            val doc = w.run()
+            w.engine.onControl(doc)
+            advanceTimeBy(64_000)
+            assertNotNull(w.engine.state.value.nextBoundary)
+            w.engine.onControl(doc.copy(run = null))
+            advanceTimeBy(1_000)
+            assertNull(w.engine.state.value.nextBoundary)
+            assertNull(w.engine.state.value.scanK)
+        }
+
+    private fun JsonObject.hackrf() = getValue("heartbeat").jsonObject.getValue("hackrf").jsonObject
+
+    @Test
+    fun `a configure that failed is done again, not taken as applied`() =
+        runTest {
+            val w = world()
+            val doc = w.run()
+            w.engine.onControl(doc)
+            advanceTimeBy(64_000)
+            // A gain push whose configure fails on a vendor request: the radio keeps the old gains.
+            w.hackrf.configureFailures.addLast(Fault.TUNE_FAILED)
+            w.engine.onControl(doc.copy(configV = 2, config = doc.config.copy(lnaDb = 24)))
+            advanceTimeBy(1.minutes)
+            assertEquals(
+                24,
+                w.backend
+                    .readings()
+                    .last()
+                    .lnaDb,
+            )
+            assertEquals(24, w.hackrf.tuning?.lnaDb, "the gain the HackRF was really given")
+        }
+
+    @Test
+    fun `a calibration that fails half-configured leaves the next Scan to set the radio up again`() =
+        runTest {
+            val w = world()
+            val doc = w.run()
+            w.engine.onControl(doc)
+            advanceTimeBy(70_000)
+            // The sample rate went to the calibration's 10 MS/s before the request that failed.
+            w.hackrf.configureFailures.addLast(Fault.TUNE_FAILED)
+            w.engine.onControl(doc.copy(commands = listOf(Command(1, "calibrate", "session1", 433.92e6, 4.0, "full"))))
+            advanceTimeBy(1.minutes)
+            assertNull(
+                w.backend
+                    .readings()
+                    .last()
+                    .stopReason,
+            )
+            assertEquals(SweepProcessor.SAMPLE_RATE, w.hackrf.sampleRate)
+        }
+
+    @Test
+    fun `a burst Run is scanned once the first sync corrects a clock that was ahead`() =
+        runTest {
+            val w = world(skewMs = 20L * 24 * 3_600_000)
+            w.backend.latencyMs = 200
+            val run = w.run().run!!
+            // On the phone's own clock the one-minute burst ended weeks ago.
+            w.engine.onControl(w.run().copy(run = run.copy(burstEndsAt = run.startsAt + 60_000)))
+            advanceTimeBy(2.minutes)
+            val ks = w.backend.readings().map { it.k }
+            assertTrue(0L in ks, "Scans of the burst: $ks")
+        }
+
+    @Test
+    fun `a fault counted while a sync is in flight is still reported`() =
+        runTest {
+            val w = world()
+            advanceTimeBy(1_000)
+            w.backend.latencyMs = 2_000
+            w.engine.requestSync()
+            advanceTimeBy(500)
+            // The heartbeat on its way was built before this.
+            w.hackrf.detached = true
+            w.engine.onDetached()
+            advanceTimeBy(1.minutes)
+            val reported =
+                w.backend.syncs.sumOf {
+                    it
+                        .hackrf()
+                        .getValue("faults")
+                        .jsonObject
+                        .d("DETACHED") ?: 0.0
+                }
+            assertEquals(1.0, reported)
+        }
+
+    @Test
+    fun `a HackRF left plugged in after flapping is opened when the backoff ends`() =
+        runTest {
+            val w = world()
+            advanceTimeBy(1_000)
+            repeat(3) {
+                w.hackrf.detached = true
+                w.engine.onDetached()
+                advanceTimeBy(1_000)
+                w.hackrf.detached = false
+                w.engine.onAttached()
+                advanceTimeBy(1_000)
+            }
+            assertEquals("detached", w.engine.state.value.hackrf, "backing off")
+            // No Run, so no Scan boundary to open it at.
+            advanceTimeBy(1.minutes)
+            assertEquals("ready", w.engine.state.value.hackrf)
+            assertEquals("ready", w.lastHackrf().s("state"))
+            assertNull(w.lastHackrf().d("detachedSince"))
+        }
+
+    @Test
+    fun `a recovery ladder level is reported once, not by every heartbeat after scanning stops`() =
+        runTest {
+            val w = world()
+            val doc = w.run()
+            w.engine.onControl(doc)
+            advanceTimeBy(64_000)
+            repeat(3) { w.hackrf.failures.addLast(Fault.TRANSFER_ERROR) }
+            advanceTimeBy(2_000)
+            w.engine.onControl(doc.copy(run = null))
+            advanceTimeBy(11.minutes)
+            val ladders = w.backend.syncs.map { it.hackrf().d("ladder") }
+            assertTrue(3.0 in ladders, "the climb to level 3 is reported: $ladders")
+            assertEquals(0.0, ladders.last(), "$ladders")
+        }
+
+    @Test
+    fun `a paused Receiver's HackRF is ready, not streaming`() =
+        runTest {
+            val w = world()
+            val doc = w.run()
+            w.engine.onControl(doc)
+            advanceTimeBy(64_000)
+            w.engine.onControl(doc.copy(paused = true))
+            advanceTimeBy(30_000)
+            assertEquals("ready", w.engine.state.value.hackrf)
+            assertEquals("ready", w.lastHackrf().s("state"))
+        }
+
+    @Test
+    fun `a wall clock set right under a learned offset does not expire the backlog`() =
+        runTest {
+            // Two days slow and synced: the engine runs on the offset it learned.
+            val w = world(skewMs = -2L * 24 * 3_600_000)
+            val doc = w.run()
+            w.engine.onControl(doc)
+            advanceTimeBy(1_000)
+            w.backend.failSyncs = 100_000
+            advanceTimeBy(79_000)
+            w.engine.onControl(doc.copy(paused = true))
+            advanceTimeBy(5_000)
+            // Android sets the clock right: until the next sync the old offset reads two days ahead.
+            w.skewMs = 0
+            w.backend.failSyncs = 0
+            w.engine.requestSync()
+            advanceTimeBy(1.minutes)
+            val ks = w.backend.readings().map { it.k }
+            assertTrue(0L in ks, "Readings synced after the outage: $ks")
+        }
+
+    @Test
+    fun `a HackRF missing from the start is detached since then on the server's clock`() =
+        runTest {
+            // Twenty minutes slow and never synced: the open fails before the first sync corrects the clock.
+            val w = World(this, skewMs = -20 * 60_000L)
+            w.backend.latencyMs = 200
+            w.hackrf.detached = true
+            w.engine.start()
+            w.engine.onControl(w.run())
+            advanceTimeBy(2.minutes)
+            val since = w.lastHackrf().d("detachedSince")!!
+            assertTrue(abs(since - t0) < 1_000, "detached ${(since - t0) / 1000} s from the start")
+        }
+
+    @Test
+    fun `a position fix is sent on the corrected clock, not the phone's own`() =
+        runTest {
+            val w = world(skewMs = -20L * 24 * 3_600_000)
+            advanceTimeBy(1_000)
+            // As :app stamps it: the phone's clock, less the fix's age.
+            w.engine.onLocation(PositionFix(12.9774, 77.5878, 6.0, w.local.now() - 500))
+            advanceTimeBy(1_000)
+            val sent =
+                w.backend.syncs
+                    .last()
+                    .getValue("position")
+                    .jsonObject
+                    .d("at")!!
+            assertTrue(abs(sent - (t0 + 500)) < 100, "sent ${(sent - t0) / 1000} s from the start")
+            w.engine.onControl(w.run())
+            advanceTimeBy(2.minutes)
+            val end =
+                assertNotNull(
+                    w.backend
+                        .readings()
+                        .first()
+                        .end,
+                )
+            assertTrue(abs(end.at - (t0 + 500)) < 100, "a Reading's ${(end.at - t0) / 1000} s from the start")
         }
 
     private fun kotlinx.serialization.json.JsonElement.findSession(session: String) =

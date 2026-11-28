@@ -25,7 +25,7 @@ import { burstLengthMs, listeningWindowMs, periodMs } from "@/convex/lib/schedul
 import { LearningBanner } from "../components/learning-banner";
 import { Button } from "../components/ui/button";
 import { Dialog, DialogClose, DialogContent, DialogFooter } from "../components/ui/dialog";
-import { Input, Label } from "../components/ui/input";
+import { Input, Label, NumberInput } from "../components/ui/input";
 import { Popover, PopoverContent, PopoverTrigger } from "../components/ui/popover";
 import { toast } from "../components/ui/toast";
 import {
@@ -47,7 +47,6 @@ type Pending = { values: OrgConfig; baseV: number; title: string; restoreV?: num
 type Versions = FunctionReturnType<typeof api.orgConfig.versions>;
 
 const same = sameValue;
-const mhzIn = (hz: number) => String(Number((hz / 1e6).toFixed(4)));
 
 export function OrganizationPage() {
   const config = useQuery(api.orgConfig.current);
@@ -202,11 +201,6 @@ function ConfigEditor({
   onSave: (values: OrgConfig, title: string) => void;
 }) {
   const [draft, setDraft] = useState<OrgConfig>(current);
-  const problem = validateOrgConfig({ ...draft, segments: sortSegments(draft.segments) });
-  const usage = useUsage(draft);
-  const set = (patch: Partial<OrgConfig>) => setDraft({ ...draft, ...patch });
-  const reset = (keys: (keyof OrgConfig)[]) =>
-    setDraft({ ...draft, ...Object.fromEntries(keys.map((k) => [k, ORG_CONFIG_DEFAULTS[k]])) });
   const keys: Record<Editor, (keyof OrgConfig)[]> = {
     segments: ["segments"],
     raster: ["rasterHz"],
@@ -214,6 +208,18 @@ function ConfigEditor({
     environment: ["environment"],
     reference: ["referenceHz"],
   };
+  // Only this tile's values, laid over the config as it is now: the draft's other values date
+  // from when the editor opened, and saving them would undo a teammate's save or a burst's end.
+  const sorted = { ...draft, segments: sortSegments(draft.segments) };
+  const values: OrgConfig = {
+    ...current,
+    ...Object.fromEntries(keys[editor].map((k) => [k, sorted[k]])),
+  };
+  const problem = validateOrgConfig(values);
+  const usage = useUsage(values);
+  const set = (patch: Partial<OrgConfig>) => setDraft({ ...draft, ...patch });
+  const reset = (keys: (keyof OrgConfig)[]) =>
+    setDraft({ ...draft, ...Object.fromEntries(keys.map((k) => [k, ORG_CONFIG_DEFAULTS[k]])) });
   const title = {
     segments: "Sweep plan",
     raster: "Channel raster",
@@ -227,10 +233,7 @@ function ConfigEditor({
       className="grid gap-3"
       onSubmit={(e) => {
         e.preventDefault();
-        onSave(
-          { ...draft, segments: sortSegments(draft.segments) },
-          `Save ${title.toLowerCase()}?`,
-        );
+        onSave(values, `Save ${title.toLowerCase()}?`);
       }}
     >
       <p className="font-medium">{title}</p>
@@ -252,11 +255,11 @@ function ConfigEditor({
       )}
       {(editor === "segments" || editor === "raster") && (
         <p className="text-sm" data-testid="sweep-effects">
-          <span className="num">{Math.round(planWidthHz(draft) / 1e6).toLocaleString()}</span> MHz ·{" "}
-          <span className="num">{formatSeconds(passMs(draft))}</span> per pass ·{" "}
-          <span className="num">{passesInFixWindow(draft)}</span> passes in the Fix window ·{" "}
+          <span className="num">{Math.round(planWidthHz(values) / 1e6).toLocaleString()}</span> MHz
+          · <span className="num">{formatSeconds(passMs(values))}</span> per pass ·{" "}
+          <span className="num">{passesInFixWindow(values)}</span> passes in the Fix window ·{" "}
           <span className="num">
-            {Math.round(planWidthHz(draft) / draft.rasterHz).toLocaleString()}
+            {Math.round(planWidthHz(values) / values.rasterHz).toLocaleString()}
           </span>{" "}
           Channels
         </p>
@@ -356,13 +359,12 @@ function ConfigEditor({
         <>
           <Label>
             Reference carrier (MHz), blank for none
-            <Input
-              type="number"
+            <NumberInput
               step="0.0001"
-              value={draft.referenceHz === null ? "" : mhzIn(draft.referenceHz)}
-              onChange={(e) =>
-                set({ referenceHz: e.target.value === "" ? null : Number(e.target.value) * 1e6 })
-              }
+              scale={1e6}
+              empty={null}
+              value={draft.referenceHz}
+              onValue={(referenceHz) => set({ referenceHz })}
             />
           </Label>
           <p className="text-sm text-muted">
@@ -384,7 +386,11 @@ function ConfigEditor({
         <Button variant="ghost" onClick={() => reset(keys[editor])}>
           Reset to default
         </Button>
-        <Button type="submit" variant="primary" disabled={problem !== null || same(draft, current)}>
+        <Button
+          type="submit"
+          variant="primary"
+          disabled={problem !== null || same(values, current)}
+        >
           Save…
         </Button>
       </div>
@@ -425,20 +431,20 @@ function SegmentsEditor({
           <li key={i} className="grid grid-cols-[1fr_1fr_auto] items-end gap-2">
             <Label>
               <span className="sr-only">Segment {i + 1} </span>Start (MHz)
-              <Input
-                type="number"
+              <NumberInput
                 step="0.0001"
-                value={mhzIn(s.startHz)}
-                onChange={(e) => setAt(i, { startHz: Number(e.target.value) * 1e6 })}
+                scale={1e6}
+                value={s.startHz}
+                onValue={(startHz) => setAt(i, { startHz })}
               />
             </Label>
             <Label>
               <span className="sr-only">Segment {i + 1} </span>End (MHz)
-              <Input
-                type="number"
+              <NumberInput
                 step="0.0001"
-                value={mhzIn(s.endHz)}
-                onChange={(e) => setAt(i, { endHz: Number(e.target.value) * 1e6 })}
+                scale={1e6}
+                value={s.endHz}
+                onValue={(endHz) => setAt(i, { endHz })}
               />
             </Label>
             <Button

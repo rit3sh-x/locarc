@@ -31,6 +31,10 @@ class FakeHackRf(
     var opens = 0
     var resets = 0
     var tuning: Tuning? = null
+    var sampleRate: Int? = null
+
+    /** Configures that fail with these faults, in order: the sample rate is set by then, the gains are not. */
+    val configureFailures = ArrayDeque<Fault>()
     private val synth = Synth(seed = 11)
     private var tuneIndex = 0
 
@@ -45,6 +49,8 @@ class FakeHackRf(
         t: Tuning,
         sampleRate: Int,
     ) {
+        this.sampleRate = sampleRate
+        configureFailures.removeFirstOrNull()?.let { throw HackRfException(it, "configure failed") }
         tuning = t
     }
 
@@ -115,6 +121,12 @@ class FakeBackend(
     val syncs = mutableListOf<JsonObject>()
     var revoked = false
     var failSyncs = 0
+
+    /** Round-trip time of every call, in virtual ms. */
+    var latencyMs = 0L
+
+    /** When set, the fleet's last change: replied to a phone whose `fleetSince` is older. */
+    var fleetAt: Long? = null
     private val json = Json
 
     override suspend fun post(
@@ -122,6 +134,11 @@ class FakeBackend(
         body: String,
         bearer: String?,
     ): HttpResponse {
+        delay(latencyMs / 2)
+        return answer(body).also { delay(latencyMs / 2) }
+    }
+
+    private fun answer(body: String): HttpResponse {
         val req = json.parseToJsonElement(body).jsonObject
         val path = req.s("path")
         val args = req.getValue("args").jsonObject
@@ -177,7 +194,32 @@ class FakeBackend(
                             },
                         )
                         put("board", kotlinx.serialization.json.JsonNull)
-                        put("fleet", kotlinx.serialization.json.JsonNull)
+                        val at = fleetAt
+                        if (at != null && (args.d("fleetSince") ?: -1.0) < at) {
+                            put(
+                                "fleet",
+                                buildJsonObject {
+                                    put("at", at.toDouble())
+                                    put(
+                                        "items",
+                                        buildJsonArray {
+                                            add(
+                                                buildJsonObject {
+                                                    put("receiver", "r1")
+                                                    put("name", "Gate 2")
+                                                    put("lat", 12.9774)
+                                                    put("lng", 77.5878)
+                                                    put("accuracyM", 7.5)
+                                                    put("pinned", false)
+                                                },
+                                            )
+                                        },
+                                    )
+                                },
+                            )
+                        } else {
+                            put("fleet", kotlinx.serialization.json.JsonNull)
+                        }
                     },
                 )
             }

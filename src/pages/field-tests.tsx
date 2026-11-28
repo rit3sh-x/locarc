@@ -5,7 +5,7 @@ import type { Doc } from "@/convex/_generated/dataModel";
 import { MIN_SCANS_FOR_N } from "@/convex/lib/fieldTest";
 import { ConfirmDialog } from "../components/confirm";
 import { Button } from "../components/ui/button";
-import { Input, Label } from "../components/ui/input";
+import { Input, Label, NumberInput } from "../components/ui/input";
 import { toast } from "../components/ui/toast";
 import { channelColour, coords, metres, mhz } from "../lib/channels";
 import { orgEffects } from "../lib/configEffects";
@@ -86,24 +86,22 @@ export function FieldTestsPage() {
             <div className="grid grid-cols-2 gap-2">
               <Label>
                 True latitude
-                <Input
+                <NumberInput
                   name="lat"
-                  type="number"
-                  step="0.000001"
+                  step="any"
                   required
-                  value={truth?.lat ?? ""}
-                  onChange={(e) => setTruth({ lat: Number(e.target.value), lng: truth?.lng ?? 0 })}
+                  value={truth?.lat ?? null}
+                  onValue={(lat) => setTruth({ lat, lng: truth?.lng ?? 0 })}
                 />
               </Label>
               <Label>
                 True longitude
-                <Input
+                <NumberInput
                   name="lng"
-                  type="number"
-                  step="0.000001"
+                  step="any"
                   required
-                  value={truth?.lng ?? ""}
-                  onChange={(e) => setTruth({ lat: truth?.lat ?? 0, lng: Number(e.target.value) })}
+                  value={truth?.lng ?? null}
+                  onValue={(lng) => setTruth({ lat: truth?.lat ?? 0, lng })}
                 />
               </Label>
             </div>

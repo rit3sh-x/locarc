@@ -16,7 +16,8 @@ fun interface Clock {
 /**
  * The phone's clock is never trusted alone (the spike phone's was 20 days off). Each sync gives
  * a sample: offset = server time − the midpoint of send and receive, ± half the round trip; the
- * uncertainty then grows by a 50 ppm drift bound. The lowest-uncertainty sample wins.
+ * uncertainty then grows by a 50 ppm drift bound. The lowest-uncertainty sample wins, until one
+ * contradicts it: then the phone's clock was stepped (automatic time, a user) and the newer holds.
  */
 class ClockSync(
     private val local: Clock,
@@ -31,10 +32,13 @@ class ClockSync(
         receivedAt: Long,
         serverTime: Long,
     ) {
-        val rtt = (receivedAt - sentAt).coerceAtLeast(0)
-        val uncertainty = rtt / 2.0 + 1
-        if (uncertainty <= uncertaintyMs()) {
-            offsetMs = serverTime - (sentAt + receivedAt) / 2.0
+        // The phone's clock stepped back during the request: it says nothing about the offset.
+        if (receivedAt < sentAt) return
+        val uncertainty = (receivedAt - sentAt) / 2.0 + 1
+        val offset = serverTime - (sentAt + receivedAt) / 2.0
+        val current = uncertaintyMs()
+        if (uncertainty <= current || abs(offset - offsetMs) > uncertainty + current) {
+            offsetMs = offset
             sampleUncertainty = uncertainty
             sampleAt = receivedAt
         }
@@ -67,8 +71,8 @@ class ClockSync(
 /**
  * Everything the phone must not lose, as plain files: one per item, written to a temporary name
  * and renamed. Send order: the newest Reading, calibration results, error reports, then the
- * backlog oldest first, at most 256 KB of Readings per sync. Items older than 24 h are dropped
- * and counted.
+ * backlog oldest first, at most 256 KB and 250 Readings per sync. Items older than 24 h are
+ * dropped and counted.
  */
 class Outbox(
     private val dir: File,
@@ -107,11 +111,20 @@ class Outbox(
 
     private fun stampOf(f: File) = f.name.substring(2, 17).toLongOrNull() ?: 0L
 
-    /** Drops Readings older than 24 h; returns how many. */
-    fun expire(): Int {
-        val old = files("r-").filter { clock.now() - stampOf(it) > MAX_AGE_MS }
-        old.forEach { it.delete() }
-        return old.size
+    private fun old(f: File) = clock.now() - stampOf(f) > MAX_AGE_MS
+
+    /**
+     * Readings older than 24 h as the clock stands. They are held back from a sync, and dropped by
+     * [expire] only if its reply leaves them that old: a wall clock set right under a learned
+     * offset makes the whole backlog look days old until a sync corrects it.
+     */
+    fun stale(): List<File> = files("r-").filter(::old)
+
+    /** Drops those of [held] still older than 24 h; returns how many. */
+    fun expire(held: List<File>): Int {
+        val gone = held.filter(::old)
+        gone.forEach { it.delete() }
+        return gone.size
     }
 
     data class Batch(
@@ -120,30 +133,42 @@ class Outbox(
         val errors: List<Pair<File, ErrorReport>>,
     )
 
-    fun next(): Batch {
-        val readings = files("r-")
+    /**
+     * One queued item. A file that can't be read (cut short by a power loss) or sent is deleted:
+     * retried, it would fail every sync after it.
+     */
+    private fun <T : Any> read(
+        f: File,
+        parse: (JsonObject) -> T?,
+    ): Pair<File, T>? {
+        val item = runCatching { parse(json.parseToJsonElement(f.readText()).jsonObject) }.getOrNull()
+        if (item == null) f.delete()
+        return item?.let { f to it }
+    }
+
+    fun next(held: List<File> = emptyList()): Batch {
+        val readings = files("r-") - held.toSet()
         val ordered = listOfNotNull(readings.lastOrNull()) + readings.dropLast(1)
         var bytes = 0
         val batch = mutableListOf<Pair<File, ReadingUpload>>()
         for (f in ordered) {
-            val r = runCatching { readingUploadFromJson(json.parseToJsonElement(f.readText()).jsonObject) }.getOrNull()
-            if (r == null) {
-                f.delete()
-                continue
-            }
-            if (batch.isNotEmpty() && bytes + r.payload.size > MAX_BATCH_BYTES) break
-            bytes += r.payload.size
-            batch += f to r
+            if (batch.size >= MAX_BATCH_READINGS) break
+            val r = read(f, ::readingUploadFromJson) ?: continue
+            if (batch.isNotEmpty() && bytes + r.second.payload.size > MAX_BATCH_BYTES) break
+            bytes += r.second.payload.size
+            batch += r
         }
         val calibration =
             files("c-").mapNotNull { f ->
-                val o = json.parseToJsonElement(f.readText()).jsonObject
-                f to CalibrationResult(o.s("session")!!, o.d("powerDbm")!!, o.d("freqOffsetHz")!!)
+                read(f) { o ->
+                    // −Infinity and NaN are not JSON: a body carrying them is refused whole.
+                    CalibrationResult(o.s("session")!!, o.d("powerDbm")!!, o.d("freqOffsetHz")!!)
+                        .takeIf { it.powerDbm.isFinite() && it.freqOffsetHz.isFinite() }
+                }
             }
         val errors =
             files("e-").take(10).mapNotNull { f ->
-                val o = json.parseToJsonElement(f.readText()).jsonObject
-                f to ErrorReport(o.s("kind")!!, o.s("message")!!, o.s("stack"), o.s("context")!!)
+                read(f) { o -> ErrorReport(o.s("kind")!!, o.s("message")!!, o.s("stack"), o.s("context")!!) }
             }
         return Batch(batch, calibration, errors)
     }
@@ -161,6 +186,9 @@ class Outbox(
 
     companion object {
         const val MAX_BATCH_BYTES = 256 * 1024
+
+        /** The backend refuses a sync of more than 300 Readings; small ones fit 256 KB many times over. */
+        const val MAX_BATCH_READINGS = 250
         const val MAX_AGE_MS = 24 * 3_600_000L
         const val MAX_ERRORS = 50
     }

@@ -2,7 +2,9 @@ package dev.locarc.app
 
 import android.content.Context
 import dev.convex.android.AuthProvider
+import dev.convex.android.AuthState
 import dev.convex.android.ConvexClientWithAuth
+import dev.convex.android.ConvexError
 import dev.locarc.core.ConvexCallException
 import dev.locarc.core.Engine
 import dev.locarc.core.ErrorReport
@@ -36,7 +38,7 @@ class ControlFeed(
             scope.launch {
                 val auth = ReceiverTokens(engine)
                 val client = ConvexClientWithAuth(url, auth)
-                client.loginFromCache()
+                login(client)
                 // Push a fresh token before the hour is up, so the socket never drops for expiry.
                 refresher =
                     launch {
@@ -52,17 +54,39 @@ class ControlFeed(
                             .onFailure { e ->
                                 // The unauthenticated-socket trap: the client still thinks it's signed
                                 // in after a failed refresh. Report it and force a fresh token.
-                                if ("UNAUTHENTICATED" in (e.message ?: "") || "Unauthenticated" in (e.message ?: "")) {
+                                if (unauthenticated(e)) {
                                     engine.reportError(
                                         ErrorReport("UnauthenticatedSocket", "control subscription lost auth", null, "control"),
                                     )
-                                    runCatching { auth.push(engine.auth.token(force = true)) }
+                                    if (client.authState.value is AuthState.Authenticated) {
+                                        runCatching { auth.push(engine.auth.token(force = true)) }
+                                    } else {
+                                        login(client)
+                                    }
                                 }
                             }
                     }
                     delay(5_000)
                 }
             }
+    }
+
+    /**
+     * Signs the client in, for as long as it takes: the first token mint fails with no network
+     * (a boot before Wi-Fi is up), and until one login succeeds the client drops every pushed token.
+     */
+    private suspend fun login(client: ConvexClientWithAuth<String>) {
+        var wait = 2_000L
+        while (client.loginFromCache().isFailure) {
+            delay(wait)
+            wait = (wait * 2).coerceAtMost(60_000L)
+        }
+    }
+
+    /** Production deployments redact the message to "Server Error": the code is in the error's data. */
+    private fun unauthenticated(e: Throwable): Boolean {
+        val text = "${(e as? ConvexError)?.data} ${e.message}"
+        return "UNAUTHENTICATED" in text || "Unauthenticated" in text
     }
 
     /** A document this build can't read is reported, not allowed to end the feed. */

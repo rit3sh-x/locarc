@@ -48,25 +48,49 @@ async function setControlRun(ctx: MutationCtx, run: Doc<"runs"> | null) {
   }
 }
 
-async function endRun(ctx: MutationCtx, runId: Id<"runs">, reason: string) {
+/**
+ * Ends the Run and discards the Scan it was in the middle of. Earlier Scans still collecting
+ * (and all of them when its burst ran out, `discard` false) have had their windows and only wait
+ * for stragglers, so each closes at its own deadline with the Readings it has.
+ */
+async function endRun(ctx: MutationCtx, runId: Id<"runs">, reason: string, discard: boolean) {
   const run = await ctx.db.get("runs", runId);
   if (!run || run.endedAt !== null) return;
-  await ctx.db.patch("runs", runId, { endedAt: Date.now(), endReason: reason });
+  const now = Date.now();
+  await ctx.db.patch("runs", runId, { endedAt: now, endReason: reason });
+  if (!discard) return;
   for (const scan of await ctx.db
     .query("scans")
     .withIndex("by_run_and_k", (q) => q.eq("run", runId))
     .order("desc")
     .take(5)) {
-    if (scan.state === "collecting") {
-      await ctx.db.patch("scans", scan._id, { state: "discarded", reason, closedAt: Date.now() });
+    if (scan.state === "collecting" && scan.startsAt + run.periodMs > now) {
+      await ctx.db.patch("scans", scan._id, { state: "discarded", reason, closedAt: now });
     }
   }
 }
 
+/**
+ * Scans missed before the last Stop say nothing about a Run started later: a Receiver would read
+ * "not reporting" before the new Run's first Scan has closed.
+ */
+async function forgetMissed(ctx: MutationCtx) {
+  for (const s of await ctx.db.query("receiverStatus").take(200)) {
+    if (s.book.missed > 0)
+      await ctx.db.patch("receiverStatus", s._id, { book: { ...s.book, missed: 0 } });
+  }
+}
+
 /** Ends the current Run (if any) and opens the next at the next whole minute. */
-export async function openRun(ctx: MutationCtx, startedBy: string, endReason: string) {
+export async function openRun(
+  ctx: MutationCtx,
+  startedBy: string,
+  endReason: string,
+  discard = true,
+) {
   const { org, version } = await currentConfig(ctx);
-  if (org.run) await endRun(ctx, org.run, endReason);
+  if (org.run) await endRun(ctx, org.run, endReason, discard);
+  else await forgetMissed(ctx);
   const plan = sweepPlan(version.values);
   const cadence = version.values.cadence;
   const startedAt = nextRunStart(Date.now());
@@ -102,7 +126,7 @@ export async function openRun(ctx: MutationCtx, startedBy: string, endReason: st
 export async function stopRun(ctx: MutationCtx, reason: string) {
   const org = await getOrg(ctx);
   if (!org.run) return;
-  await endRun(ctx, org.run, reason);
+  await endRun(ctx, org.run, reason, true);
   await ctx.db.patch("organization", org._id, { run: null });
   await setControlRun(ctx, null);
 }
@@ -199,7 +223,7 @@ export const burstEnd = internalMutation({
     await writeOrgConfig(ctx, org, { ...version.values, cadence }, "Locarc", [
       `Cadence: burst ended, back to ${describeCadence(cadence)}`,
     ]);
-    await openRun(ctx, "Locarc", "Burst ended");
+    await openRun(ctx, "Locarc", "Burst ended", false);
     return null;
   },
 });

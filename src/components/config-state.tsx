@@ -1,6 +1,6 @@
 import { cn } from "cn";
 import type { Doc } from "@/convex/_generated/dataModel";
-import { relative } from "../lib/time";
+import { ago } from "../lib/time";
 
 type R = Pick<Doc<"receivers">, "status" | "configV" | "appliedV" | "rejected" | "configAt">;
 
@@ -14,7 +14,7 @@ function configState(r: R, now: number) {
   const late = now - r.configAt > 10 * 60_000;
   return {
     tone: late ? "warn" : "muted",
-    text: `Pending v${r.configV} · ${relative(r.configAt, now)}`,
+    text: `Pending v${r.configV} · ${ago(r.configAt, now)}`,
   } as const;
 }
 

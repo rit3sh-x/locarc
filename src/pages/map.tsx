@@ -10,7 +10,7 @@ import { channelColours, coords, metres, mhz } from "../lib/channels";
 import { circle, occupancyText, spanText, useBoard } from "../lib/emitters";
 import { useFleet } from "../lib/fleet";
 import { coverageHull, latestPerEmitter, receiverMarkers } from "../lib/mapData";
-import { dateTime, relative, useNow } from "../lib/time";
+import { ago, dateTime, useNow } from "../lib/time";
 
 const MapCanvas = lazy(() => import("../components/map/map-canvas"));
 const route = getRouteApi("/app/map");
@@ -190,6 +190,14 @@ export function MapPage() {
                 {watched.has(c) ? ` · ${watched.get(c)}` : ""}
               </option>
             ))}
+            {/* The chosen Emitter stays listed when it isn't located, or the select would read
+                "All Emitters" over an empty map and couldn't be switched back to it. */}
+            {em !== undefined && !freqs.includes(em) && (
+              <option value={em}>
+                {mhz(em)}
+                {watched.has(em) ? ` · ${watched.get(em)}` : ""} (not located)
+              </option>
+            )}
           </select>
         </label>
 
@@ -222,7 +230,7 @@ export function MapPage() {
                   </Link>
                   <span className="num text-xs text-muted" data-testid="fix-position">
                     {coords(f.lat, f.lng)} · ≈ {metres(f.radiusM)} · {f.receiverCount} Receivers ·{" "}
-                    {relative(f.at, now)}
+                    {ago(f.at, now)}
                     {f.missed > 0 ? ` · missed ${f.missed} Scan${f.missed > 1 ? "s" : ""}` : ""}
                   </span>
                   <span className="num text-xs">

@@ -21,11 +21,11 @@ import { hackrfLabel, SetupBadge, StateChip, windowLabel } from "../components/h
 import { PairDialogContent } from "../components/pair-dialog";
 import { Button } from "../components/ui/button";
 import { Dialog } from "../components/ui/dialog";
-import { Input, Label } from "../components/ui/input";
+import { Input, Label, NumberInput } from "../components/ui/input";
 import { toast } from "../components/ui/toast";
 import { coords, metres } from "../lib/channels";
 import { useFleet } from "../lib/fleet";
-import { dateTime, relative, useNow } from "../lib/time";
+import { ago, dateTime, useNow } from "../lib/time";
 import { Section } from "./settings";
 
 const MapCanvas = lazy(() => import("../components/map/map-canvas"));
@@ -72,7 +72,7 @@ export function ReceiverPage() {
         <p role="status" className="rounded-md border border-warn/45 bg-warn/10 p-3 text-sm">
           {r.rejected?.v === r.configV
             ? `v${r.configV} was rejected (${r.rejected.reason}); the phone still runs v${running.v}.`
-            : `v${r.configV} is pending (${relative(r.configAt, now)}); the phone still runs v${running.v}.`}
+            : `v${r.configV} is pending (${ago(r.configAt, now)}); the phone still runs v${running.v}.`}
         </p>
       )}
       <CalibrationPanel />
@@ -195,23 +195,15 @@ export function ReceiverPage() {
               <div className="grid grid-cols-2 gap-2">
                 <Label>
                   Offset (dB, ±30)
-                  <Input
-                    type="number"
+                  <NumberInput
                     step="0.1"
                     value={d.offsetDb}
-                    onChange={(e) =>
-                      set({ offsetDb: Number(e.target.value), offsetSource: "manual" })
-                    }
+                    onValue={(offsetDb) => set({ offsetDb, offsetSource: "manual" })}
                   />
                 </Label>
                 <Label>
                   Frequency correction (ppm, ±50)
-                  <Input
-                    type="number"
-                    step="0.01"
-                    value={d.ppm}
-                    onChange={(e) => set({ ppm: Number(e.target.value) })}
-                  />
+                  <NumberInput step="0.01" value={d.ppm} onValue={(ppm) => set({ ppm })} />
                 </Label>
               </div>
             )}
@@ -363,7 +355,7 @@ function HealthPanel({
       )}
       {reasons.length === 0 ? (
         <p className="text-muted">
-          No active reasons{s?.lastSeenAt ? ` · last seen ${relative(s.lastSeenAt, now)}` : ""}.
+          No active reasons{s?.lastSeenAt ? ` · last seen ${ago(s.lastSeenAt, now)}` : ""}.
         </p>
       ) : (
         <ul className="grid gap-1 text-sm" data-testid="health-reasons">
@@ -450,7 +442,13 @@ function ConfigSection({
   const [draft, setDraft] = useState<ReceiverConfig | null>(null);
   const [confirm, setConfirm] = useState(false);
   const set = (patch: Partial<ReceiverConfig>) => setDraft((d) => (d ? { ...d, ...patch } : d));
-  const problem = draft && validateReceiverConfig(draft);
+  // Only this section's fields go over the config as it is now: whatever changed elsewhere while
+  // the editor was open (a calibration, another section, a teammate) is kept, not reverted.
+  const values: ReceiverConfig | null = draft && {
+    ...r.config,
+    ...Object.fromEntries(fields.map((f) => [f, draft[f]])),
+  };
+  const problem = values && validateReceiverConfig(values);
   const defaults = receiverConfigDefaults(r.name);
   return (
     <Section
@@ -465,7 +463,7 @@ function ConfigSection({
       }
     >
       {map?.(draft, set)}
-      {draft ? (
+      {draft && values ? (
         <form
           className="grid gap-3"
           onSubmit={(e) => {
@@ -498,7 +496,7 @@ function ConfigSection({
             <Button
               type="submit"
               variant="primary"
-              disabled={!!problem || receiverConfigDiff(r.config, draft).length === 0}
+              disabled={!!problem || receiverConfigDiff(r.config, values).length === 0}
             >
               Save…
             </Button>
@@ -507,7 +505,7 @@ function ConfigSection({
             open={confirm}
             onOpenChange={setConfirm}
             title={`Push ${title.toLowerCase()} to ${r.name}?`}
-            lines={receiverConfigDiff(r.config, draft)}
+            lines={receiverConfigDiff(r.config, values)}
             warnings={
               detail.status && detail.status.state === "offline"
                 ? [`${r.name} is offline: it gets this when it reconnects.`]
@@ -515,7 +513,7 @@ function ConfigSection({
             }
             confirmLabel="Push"
             onConfirm={async () => {
-              await push({ changes: [{ receiverId: r._id, expectedV: r.configV, values: draft }] });
+              await push({ changes: [{ receiverId: r._id, expectedV: r.configV, values }] });
               setDraft(null);
             }}
           />
@@ -609,15 +607,14 @@ function PositionSection({ detail }: { detail: Detail }) {
             <div className="grid grid-cols-2 gap-2">
               <Label>
                 Latitude
-                <Input
-                  type="number"
-                  step="0.00001"
+                <NumberInput
+                  step="any"
                   value={d.position.lat}
-                  onChange={(e) =>
+                  onValue={(lat) =>
                     set({
                       position: {
                         ...(d.position as { mode: "pinned"; lat: number; lng: number }),
-                        lat: Number(e.target.value),
+                        lat,
                       },
                     })
                   }
@@ -625,15 +622,14 @@ function PositionSection({ detail }: { detail: Detail }) {
               </Label>
               <Label>
                 Longitude
-                <Input
-                  type="number"
-                  step="0.00001"
+                <NumberInput
+                  step="any"
                   value={d.position.lng}
-                  onChange={(e) =>
+                  onValue={(lng) =>
                     set({
                       position: {
                         ...(d.position as { mode: "pinned"; lat: number; lng: number }),
-                        lng: Number(e.target.value),
+                        lng,
                       },
                     })
                   }

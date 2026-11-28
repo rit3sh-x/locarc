@@ -23,7 +23,7 @@ test("scanning end to end: a burst starts, Scans close into Emitters near the tr
     await page.getByLabel("Cadence").selectOption("oneMinute:4");
     await page.getByRole("button", { name: "Start…" }).click();
     const confirm = page.getByRole("dialog", { name: "Start scanning?" });
-    await expect(confirm).toContainText(/Run \d+ starts at \d\d:\d\d\./);
+    await expect(confirm).toContainText(/The Run starts at \d\d:\d\d\./);
     await expect(confirm).toContainText("1-min burst for 4 h, then every 15 min");
     await confirm.getByRole("button", { name: "Start" }).click();
 

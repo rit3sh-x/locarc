@@ -163,6 +163,31 @@ describe("Runs", () => {
     expect((await scans(t)).length).toBe(1);
   });
 
+  test("Stop discards the Scan in progress, not an earlier one still waiting for a straggler", async () => {
+    const t = makeTest();
+    const { op, ids } = await fleet(t, ["A", "B"]);
+    const [a, b] = ids as [Id<"receivers">, Id<"receivers">];
+    await op.mutation(api.runs.start, { cadence: { kind: "steady", minutes: 5 } });
+    const runId = (await op.query(api.live.run, {})).run?._id as Id<"runs">;
+    // A reports Scan 1 at the end of its window; B stays expected and never reports.
+    await advance(t, RUN0 - Date.now() + 297_000);
+    await syncReading(t, a, reading(runId, 0));
+    await rx(t, b).mutation(api.sync.sync, { sentAt: Date.now(), heartbeat: healthyHeartbeat() });
+    await advance(t, 13_000);
+    expect((await scans(t)).map((s) => [s.k, s.state])).toEqual([
+      [0, "collecting"],
+      [1, "collecting"],
+    ]);
+
+    await op.mutation(api.runs.stop, {});
+    expect((await scans(t)).map((s) => [s.k, s.state])).toEqual([
+      [0, "collecting"],
+      [1, "discarded"],
+    ]);
+    await advance(t, 20_000);
+    expect((await scans(t))[0]).toMatchObject({ k: 0, state: "no_fix", reported: 1 });
+  });
+
   test("a burst reverts to its steady cadence at its end", async () => {
     const t = makeTest();
     const { op } = await fleet(t, ["A"]);
@@ -179,6 +204,34 @@ describe("Runs", () => {
       author: "Locarc",
       values: { cadence: { kind: "steady", minutes: 15 } },
     });
+  });
+});
+
+describe("a burst's end", () => {
+  test("leaves its last Scans to close at their own deadlines with the Readings they have", async () => {
+    const t = makeTest();
+    const { op, ids } = await fleet(t, ["A", "B"]);
+    const [a, b] = ids as [Id<"receivers">, Id<"receivers">];
+    await op.mutation(api.runs.start, {
+      cadence: { kind: "continuous", minutes: 15, revertMinutes: 15 },
+    });
+    const runId = (await op.query(api.live.run, {})).run?._id as Id<"runs">;
+    await advance(t, RUN0 - Date.now());
+    // B stays expected (it heartbeats) but never reports, so each Scan waits out its deadline.
+    for (let k = 0; k < 60; k++) {
+      await advance(t, 12_000);
+      await syncReading(t, a, reading(runId, k));
+      await rx(t, b).mutation(api.sync.sync, { sentAt: Date.now(), heartbeat: healthyHeartbeat() });
+      await advance(t, 3_000);
+    }
+    expect((await op.query(api.live.run, {})).run?.number).toBe(2);
+    await advance(t, 30_000);
+    const last = (await scans(t)).filter((s) => s.run === runId).slice(-3);
+    expect(last.map((s) => [s.k, s.state, s.reported])).toEqual([
+      [57, "no_fix", 1],
+      [58, "no_fix", 1],
+      [59, "no_fix", 1],
+    ]);
   });
 });
 
@@ -205,6 +258,30 @@ describe("sync", () => {
       [true, false, false],
       [false, true, false],
     ]);
+  });
+
+  test("a window an Operator cut short (pause, calibration) is no fault of the Receiver's", async () => {
+    const t = makeTest();
+    const { op, ids } = await fleet(t, ["A"]);
+    const [a] = ids as [Id<"receivers">];
+    await op.mutation(api.runs.start, {
+      cadence: { kind: "oneMinute", hours: 1, revertMinutes: 5 },
+    });
+    await advance(t, RUN0 - Date.now() + 1500);
+    const runId = (await op.query(api.live.run, {})).run?._id as Id<"runs">;
+    const status = () => t.run((ctx) => ctx.db.query("receiverStatus").first());
+    for (const [k, stopReason] of ["paused", "calibrating"].entries()) {
+      await syncReading(t, a, reading(runId, k, { stopReason }));
+      await advance(t, 60_000);
+    }
+    expect((await scans(t)).map((s) => s.partial)).toEqual([1, 1, 0]);
+    expect((await status())?.reasons.map((r) => r.code)).toEqual([]);
+    // Its own stops still count: two of the last five and it is Degraded.
+    for (const [i, stopReason] of ["DETACHED", "self-paused (thermal)"].entries()) {
+      await syncReading(t, a, reading(runId, 2 + i, { stopReason }));
+      await advance(t, 60_000);
+    }
+    expect((await status())?.reasons.map((r) => r.code)).toEqual(["partial"]);
   });
 
   test("closes at the deadline, flags late Readings and drops unknown Scans", async () => {

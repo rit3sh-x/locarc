@@ -3,7 +3,7 @@ import { useMutation, useQuery } from "convex/react";
 import { api } from "@/convex/_generated/api";
 import { Button } from "../components/ui/button";
 import { toast } from "../components/ui/toast";
-import { dateTime, relative, useNow } from "../lib/time";
+import { ago, dateTime, useNow } from "../lib/time";
 import { Section } from "./settings";
 
 /** Errors from the website, the server and Receivers, grouped by fingerprint (kept 30 days). */
@@ -50,7 +50,7 @@ export function DiagnosticsPage() {
                   )}
                 </div>
                 <p className="text-xs text-muted">
-                  first {dateTime(e.firstAt)} · last {relative(e.lastAt, now)} · version{" "}
+                  first {dateTime(e.firstAt)} · last {ago(e.lastAt, now)} · version{" "}
                   <span className="num">{e.latestVersion}</span> · {e.latestContext}
                 </p>
                 {e.sampleStack && (

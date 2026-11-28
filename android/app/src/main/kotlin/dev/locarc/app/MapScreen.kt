@@ -291,7 +291,8 @@ private fun draw(
     if (style.getLayer("regions") == null) addLayers(style, dark)
 
     // Auto-zoom: frame everything at first, and again whenever an Emitter or Receiver comes or goes.
-    val what = "${fleet.map { it.receiver }}|${items.map { it.ch }}|${position != null}"
+    // Sorted: the backend moves a Receiver that moved to the end, and Emitters are listed by a radius that changes.
+    val what = "${fleet.map { it.receiver }.sorted()}|${items.map { it.ch }.sorted()}|${position != null}"
     if (sent["framed"] != what) {
         val all = points(fleet, position, items)
         if (all.isNotEmpty()) {

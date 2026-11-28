@@ -32,7 +32,7 @@ export const THRESHOLDS = {
   missedScans: 2,
   clockUncertaintyMs: 500,
   partialOfLast5: 2,
-  clippedInLast3: 1,
+  clippedInLast3: 2,
   ladderLevel: 3,
   ladderWindowMs: 30 * 60_000,
   detachedDuringRunMs: 5 * 60_000,
@@ -229,10 +229,11 @@ export function evaluate(h: HealthInput): {
         `±${Math.round(s.gpsAccuracyM)} m vs 50 m`,
       );
     }
+    // Low battery no longer pauses scanning, so it informs rather than degrades.
     if (s.battery < THRESHOLDS.batteryLow && !s.charging && !s.selfPause) {
       add(
         "battery",
-        "warning",
+        "neutral",
         `battery ${Math.round(s.battery * 100)}%`,
         `${Math.round(s.battery * 100)}% not charging vs 30%`,
       );
@@ -259,7 +260,8 @@ export function evaluate(h: HealthInput): {
   if (partial >= THRESHOLDS.partialOfLast5) {
     add("partial", "warning", `${partial} of last 5 windows cut short`, `${partial} of 5 vs 2`);
   }
-  if (b.recentClipped.slice(-3).some(Boolean)) {
+  // One clipped Reading is a passing burst; two of the last three is steady overload.
+  if (b.recentClipped.slice(-3).filter(Boolean).length >= THRESHOLDS.clippedInLast3) {
     const at = b.clippedHz === null ? "" : ` at ${formatMHz(b.clippedHz)}`;
     add("clipping", "warning", `gain too high${at}`, "clipped slices in the last 3 Readings");
   }

@@ -346,14 +346,16 @@ export function nextBoard(o: {
   previousAt: number | null;
   raster: number;
 }): BoardOutcome {
-  const prev = new Map(o.previous.map((p) => [p.ch * o.raster, p]));
+  // The board knows an Emitter by its Channel: a Watchlist name off the raster (kept through a
+  // raster change) is not `ch * raster`, and would never find its own item by frequency.
+  const prev = new Map(o.previous.map((p) => [p.ch, p]));
   const appeared = new Set<number>();
   const store = new Map<number, Exclude<StoreKind, null>>();
   const items: BoardItem[] = [];
   const seen = new Set<number>();
   for (const e of o.emitters) {
-    seen.add(e.freqHz);
-    const p = prev.get(e.freqHz);
+    seen.add(e.ch);
+    const p = prev.get(e.ch);
     const recent = p !== undefined && p.missed !== null && p.missed < LEAVES_AFTER_MISSED;
     const est = e.estimate;
     let position = p?.position ?? null;
@@ -412,7 +414,7 @@ export function nextBoard(o: {
         lastLocatedAt: (o.previousAt ?? o.at) - (LEAVES_AFTER_MISSED - 1) * o.periodMs,
       });
     }
-    if (seen.has(freqHz) || p.missed === null || p.missed + 1 >= LEAVES_AFTER_MISSED) continue;
+    if (seen.has(p.ch) || p.missed === null || p.missed + 1 >= LEAVES_AFTER_MISSED) continue;
     // Located recently but not heard now: carried, dimmed, with its last position.
     items.push({
       ...p,
